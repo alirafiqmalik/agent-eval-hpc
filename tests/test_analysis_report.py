@@ -182,3 +182,18 @@ def test_wilson_and_coverage():
         "expected_cells": 2,
         "missing_items": ["b"],
     }
+
+
+def test_dedupe_keeps_one_scored_trial_per_system_and_item(tmp_path):
+    first, rerun = tmp_path / "first", tmp_path / "rerun"
+    trial(first, "rag", "q1", {"reward": 1})
+    trial(first, "rag", "q2", None)
+    trial(rerun, "rag", "q1", {"reward": 0})
+    trial(rerun, "rag", "q2", {"reward": 1})
+    out = tmp_path / "report"
+    assert main(["report", str(first), str(rerun), "--out", str(out), "--dedupe"]) == 0
+    row = csv_rows(out / "scorecard.csv")[0]
+    assert (row["n"], row["scored"], row["passed"]) == ("2", "2", "2")
+    out_all = tmp_path / "report-all"
+    assert main(["report", str(first), str(rerun), "--out", str(out_all)]) == 0
+    assert csv_rows(out_all / "scorecard.csv")[0]["n"] == "4"

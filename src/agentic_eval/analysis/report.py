@@ -90,6 +90,7 @@ def write_report(
     pairs: Path | None = None,
     baseline: str | None = None,
     expected: list[str] | None = None,
+    dedupe: bool = False,
 ) -> Path:
     data = collect(runs)
     trials = [trial_record(trial) for trial in data.trials]
@@ -105,8 +106,11 @@ def write_report(
     for row in trials:
         row["system"] = system_name(field_key(row, system))
         row["total_tokens"] = total_tokens(row)
+    if dedupe:
+        trials = first_scored(trials)
+    kept = {row["trial_key"] for row in trials}
     systems = group_by(trials, lambda row: row["system"])
-    calls = [asdict(call) for call in data.calls]
+    calls = [asdict(call) for call in data.calls if call.trial_key in kept]
     trial_systems = {row["trial_key"]: row["system"] for row in trials}
     for call in calls:
         call["system"] = trial_systems[call["trial_key"]]
@@ -308,6 +312,21 @@ def add_report_parser(actions) -> None:
     command.add_argument("--pairs", type=Path, help="judge CSV with item,system_a,system_b,winner")
     command.add_argument("--baseline", help="system ID as shown in scorecard.csv")
     command.add_argument("--expected-items", type=Path, help="expected item IDs, one per line")
+    command.add_argument(
+        "--dedupe",
+        action="store_true",
+        help="keep the first scored trial per system and item across reruns",
+    )
+
+
+def first_scored(trials: list[dict]) -> list[dict]:
+    """Keep one trial per system and item: the first scored one, in run-directory order."""
+    kept: dict[tuple, dict] = {}
+    for row in trials:
+        key = (row["system"], row["item"])
+        if key not in kept or (row["scored"] and not kept[key]["scored"]):
+            kept[key] = row
+    return list(kept.values())
 
 
 def run_report(args: Namespace) -> Path:
@@ -324,4 +343,5 @@ def run_report(args: Namespace) -> Path:
         pairs=args.pairs,
         baseline=args.baseline,
         expected=expected,
+        dedupe=args.dedupe,
     )
