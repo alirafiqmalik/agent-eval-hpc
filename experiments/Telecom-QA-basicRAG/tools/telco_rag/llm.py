@@ -50,7 +50,16 @@ class ChatClient:
 
         self.model = await self._retry(discover)
 
-    async def complete(self, task_id: str, kind: str, prompt: str, max_tokens: int) -> Call:
+    async def complete(
+        self,
+        task_id: str,
+        kind: str,
+        prompt: str,
+        max_tokens: int,
+        *,
+        enable_thinking: bool | None = False,
+        reasoning_effort: str | None = None,
+    ) -> Call:
         seed = int.from_bytes(hashlib.sha256(f"{task_id}\0{kind}".encode()).digest()[:4], "big")
         sampling = {
             "temperature": 0.7,
@@ -58,8 +67,11 @@ class ChatClient:
             "top_k": 20,
             "seed": seed,
             "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": False},
         }
+        if enable_thinking is not None:
+            sampling["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+        if reasoning_effort is not None:
+            sampling["reasoning_effort"] = reasoning_effort
         start = perf_counter()
 
         async def request():

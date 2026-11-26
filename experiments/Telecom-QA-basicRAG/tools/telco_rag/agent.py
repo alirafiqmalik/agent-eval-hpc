@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import re
 from dataclasses import asdict
 from pathlib import Path
 from weakref import WeakKeyDictionary
@@ -10,28 +9,21 @@ from harbor.agents.base import BaseAgent
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
-from harbor.models.trajectories.agent import Agent
-from harbor.models.trajectories.metrics import Metrics
-from harbor.models.trajectories.step import Step
-from harbor.models.trajectories.trajectory import Trajectory
 
 from .embedder import QwenEmbedder
+from .harbor_io import read_instruction, record_usage, write_trajectory
 from .index import SearchIndex, index_path
 from .llm import Call, ChatClient
 from .pipeline import DEVIATIONS, Config, Retrieval, Router, Trace, run_pipeline
 from .prompts import Option, Question
 
-JSON_FENCE = re.compile(r"^ *```json[ \t]*\r?\n(.*?)^ *```[ \t]*$", re.DOTALL | re.MULTILINE)
 _INIT_LOCKS: WeakKeyDictionary = WeakKeyDictionary()
 _RETRIEVAL: dict[Path, Retrieval] = {}
 _ROUTERS: dict[tuple[Path, Path], Router] = {}
 
 
 def parse_instruction(instruction: str) -> Question:
-    block = JSON_FENCE.search(instruction.replace("\r\n", "\n"))
-    if block is None:
-        raise ValueError("Expected a fenced JSON task in the Harbor instruction")
-    item = json.loads(block[1])
+    item = read_instruction(instruction)
     kind = item["kind"]
     if kind not in {"mcq", "open"}:
         raise ValueError(f"Unsupported Telecom QA kind {kind!r}")
@@ -117,59 +109,15 @@ class _TelecomAgent(BaseAgent):
                 "deviations": DEVIATIONS,
                 "call_count": len(calls),
             }
-            context.n_input_tokens = _usage_total([call.prompt_tokens for call in calls])
-            context.n_output_tokens = _usage_total([call.completion_tokens for call in calls])
-            context.n_cache_tokens = _usage_total([call.cached_tokens for call in calls])
+            record_usage(context, calls)
             await asyncio.to_thread(self._write_logs, client.model, trace, calls, answer)
 
     def _write_logs(self, model: str | None, trace: Trace, calls: list[Call], answer: str | None):
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         (self.logs_dir / "rag_trace.json").write_text(json.dumps(asdict(trace), indent=2))
-        if calls:
-            steps = [
-                Step(
-                    step_id=number,
-                    source="agent",
-                    model_name=model,
-                    message=call.text,
-                    llm_call_count=1,
-                    metrics=Metrics(
-                        prompt_tokens=call.prompt_tokens,
-                        completion_tokens=call.completion_tokens,
-                        cached_tokens=call.cached_tokens,
-                    ),
-                    extra={
-                        "kind": call.kind,
-                        "e2e_seconds": call.e2e_seconds,
-                        "ttft_seconds": call.ttft_seconds,
-                        "finish_reason": call.finish_reason,
-                        "sampling": call.sampling,
-                    },
-                )
-                for number, call in enumerate(calls, 1)
-            ]
-            trajectory = Trajectory(
-                session_id=self.session_id,
-                agent=Agent(
-                    name=self.name(),
-                    version=self.version(),
-                    model_name=model,
-                ),
-                steps=steps,
-            )
-            (self.logs_dir / "trajectory.json").write_text(
-                trajectory.model_dump_json(indent=2, exclude_none=True)
-            )
+        write_trajectory(self, model, calls)
         if answer is not None:
             (self.logs_dir / "answer.json").write_text(json.dumps({"text": answer}))
-
-
-def _usage_total(values: list[int | None]) -> int | None:
-    return (
-        sum(value for value in values if value is not None)
-        if values and None not in values
-        else None
-    )
 
 
 class ClosedBookAgent(_TelecomAgent):

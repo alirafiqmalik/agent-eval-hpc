@@ -1,0 +1,10 @@
+job_name: deepspecs-judge
+n_attempts: 1
+n_concurrent_trials: 32
+environment:
+  type: singularity
+agents:
+  - import_path: telco_rag.judge:PairwiseJudgeAgent
+    model_name: openai/gpt-oss-120b
+datasets:
+  - path: experiments/private/telecom-qa/judge/round1

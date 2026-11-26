@@ -1,0 +1,20 @@
+agent:
+  model: openai/gpt-oss-120b
+job:
+  agents:
+    - import_path: telco_rag.judge:PairwiseJudgeAgent
+      model_name: openai/gpt-oss-120b
+runner:
+  prepare_command: ""
+  hardware:
+    id: unity-l40s-x2-telecom-qa-v1
+    gpu_count: 2
+    allocated_cpus: 16
+    allocated_memory_mb: 131072
+  model_server:
+    context_length: 16384
+    command: >-
+      vllm serve {model} --revision b5c939de8f754692c1647ca79fbf85e8c1e70f8a
+      --port {port} --max-model-len {context_length}
+      --tensor-parallel-size 2 --gpu-memory-utilization 0.90 --max-num-seqs 64
+      --enable-prefix-caching
