@@ -7,7 +7,10 @@ from collections import Counter
 from pathlib import Path
 
 OPTION_IDS = ()
-EXPLICIT = re.compile(r"(?:^|[.!?]\s+)\s*answer(?:\s+option\s+|\s*:\s*)([0-9]+)\b", re.I)
+EXPLICIT = re.compile(
+    r"(?:^|[.!?]\s+)[\s*_#>`-]*answer(?:\s*:\s*|\s+)(?:option\s*)?\**\s*([0-9]+)\b",
+    re.I | re.M,
+)
 OPTION = re.compile(r"^\s*option\s+([0-9]+)\b", re.I)
 
 
@@ -24,6 +27,9 @@ def extract(text, option_ids):
         number = option[1]
     elif re.fullmatch(r"[0-9]+", text):
         number = text
+    elif anywhere := EXPLICIT.findall(text):
+        # An answer line followed by an explanation still names the choice.
+        number = anywhere[-1]
     else:
         return None, "ambiguous"
     # Compare strings to bound conversion even for arbitrarily long model replies.

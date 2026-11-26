@@ -106,6 +106,10 @@ def test_deepspecs_mirror_and_rewrite(download, tmp_path, monkeypatch):
         ("8", (None, "ambiguous")),
         ("My pick is option 2", (None, "ambiguous")),
         ("Answeroption 2", (None, "ambiguous")),
+        ("Answer option 3\nThis is because option 1 covers only LTE.", (3, "ok")),
+        ("**Answer option 2**", (2, "ok")),
+        ("Answer: Option 3", (3, "ok")),
+        ("Reasoning first.\n\nAnswer option 1\n\nWhy not option 4: it is LTE.", (1, "ok")),
         ("", (None, "missing")),
     ],
 )
