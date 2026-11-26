@@ -30,6 +30,7 @@ def summarize(run_dir):
     groups = {}
     missing = []
     missing_locks = []
+    contaminated = []
     for job_dir in sorted(path for path in logs.glob("*") if path.is_dir()):
         lock = read_json(job_dir / "lock.json")
         if not lock.get("trials"):
@@ -48,9 +49,13 @@ def summarize(run_dir):
                 continue
             benchmark = task.split("-", 1)[0]
             key = SCORE_KEYS[benchmark]
-            rewards = read_json(result_path.parent / "verifier/reward.json")
-            if key not in rewards:
-                rewards = (result.get("verifier_result") or {}).get("rewards") or {}
+            # Harbor reads the reward before teardown. Files on disk can be rewritten by a
+            # verifier that reached this trial's container through a reused port.
+            rewards = (result.get("verifier_result") or {}).get("rewards") or {}
+            details = read_json(result_path.parent / "verifier/details.json")
+            if details and details.get("id") != task:
+                contaminated.append({"job": job_dir.name, "trial": result_path.parent.name})
+                continue
             score = rewards.get(key)
             if type(score) in (int, float) and score in (0, 1):
                 scores.setdefault(cell, []).append(int(score))
@@ -80,6 +85,7 @@ def summarize(run_dir):
         "by_agent": groups,
         "missing": missing,
         "missing_locks": missing_locks,
+        "contaminated": contaminated,
     }
     results = run_dir / "results"
     results.mkdir(parents=True, exist_ok=True)

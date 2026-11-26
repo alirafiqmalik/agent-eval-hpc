@@ -223,3 +223,30 @@ def test_summary_requires_scores_for_all_locked_cells(tmp_path):
         "missing": 0,
         "reward": 1,
     }
+
+
+def test_summary_rejects_scores_graded_for_another_task(tmp_path):
+    summary = load("tools/eval/summarize.py", "telecom_summary_contamination")
+    job = tmp_path / "logs/synthetic-job"
+    job.mkdir(parents=True)
+    agent = {"import_path": "telco_rag.agent:BasicRagAgent"}
+    (job / "lock.json").write_text(
+        json.dumps({"trials": [{"agent": agent, "task": {"name": "teleqna-00007"}}]})
+    )
+    trial = job / "teleqna-00007__x"
+    (trial / "verifier").mkdir(parents=True)
+    (trial / "result.json").write_text(
+        json.dumps(
+            {
+                "task_name": "teleqna-00007",
+                "config": {"agent": agent},
+                "verifier_result": {"rewards": {"reward": 1}},
+            }
+        )
+    )
+    (trial / "verifier/details.json").write_text(json.dumps({"id": "teleqna-00042"}))
+    summary.summarize(tmp_path)
+    report = json.loads((tmp_path / "results/summary.json").read_text())
+    assert report["complete"] is False
+    assert report["contaminated"] == [{"job": "synthetic-job", "trial": "teleqna-00007__x"}]
+    assert report["by_agent"]["basic-rag"]["teleqna"]["scored"] == 0
