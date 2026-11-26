@@ -1,0 +1,37 @@
+Bootstrap: docker
+From: python:3.12.13-slim-bookworm
+
+%post
+    set -eu
+    apt-get update
+    apt-get install -y --no-install-recommends tmux
+    rm -rf /var/lib/apt/lists/*
+    python3 -m venv /opt/harbor-server
+    /opt/harbor-server/bin/pip install --no-cache-dir \
+        uvicorn==0.54.0 fastapi==0.142.2 asciinema==2.4.0
+    ln -s /opt/harbor-server/bin/asciinema /usr/local/bin/asciinema
+    rm /usr/bin/apt /usr/bin/apt-get
+    ln -sf /usr/local/bin/python3 /usr/bin/python3
+    mkdir -p /app /tests /logs /staging
+    mv /usr/bin/su /usr/bin/su.original
+    cat > /usr/bin/su <<'SH'
+#!/bin/sh
+if [ "$(id -u)" -eq 0 ] && [ "$1" = root ]; then
+    shift
+    if [ "$1" = -s ]; then
+        shell="$2"
+        shift 2
+    else
+        shell=/bin/sh
+    fi
+    if [ "$1" = -c ]; then
+        shift
+        exec "$shell" -c "$1"
+    fi
+fi
+exec /usr/bin/su.original "$@"
+SH
+    chmod 755 /usr/bin/su
+
+%labels
+    Name Telecom-QA-basicRAG

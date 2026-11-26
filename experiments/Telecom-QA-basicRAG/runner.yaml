@@ -1,0 +1,12 @@
+hardware:
+  id: unity-a100-80g-v1
+  gpu_count: 1
+  gpu_name: NVIDIA A100-SXM4-80GB
+  gpu_memory_mb: 81920
+  allocated_cpus: 8
+  allocated_memory_mb: 131072
+walltime_seconds: 14400
+model_server:
+  port: 8000
+  context_length: 9216
+  command: vllm serve {model} --port {port} --max-model-len {context_length} --enable-prefix-caching

@@ -1,0 +1,15 @@
+job_name: telecom-qa-basicrag
+n_attempts: 1
+n_concurrent_trials: 48
+environment:
+  type: singularity
+agents:
+  - import_path: telco_rag.agent:ClosedBookAgent
+    model_name: Qwen/Qwen3-4B
+  - import_path: telco_rag.agent:BasicRagAgent
+    model_name: Qwen/Qwen3-4B
+  - import_path: telco_rag.agent:TelcoRagAgent
+    model_name: Qwen/Qwen3-4B
+datasets:
+  - path: experiments/private/telecom-qa/tasks/teleqna
+  - path: experiments/private/telecom-qa/tasks/deepspecs
