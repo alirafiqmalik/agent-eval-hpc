@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from agentic_eval.analysis.report import add_report_parser, run_report
 from agentic_eval.jobs import validate_experiment
 from agentic_eval.launch import run_job, unpack_run
 from agentic_eval.unity import request_for
@@ -46,12 +47,16 @@ def parser() -> argparse.ArgumentParser:
         _add_runner_args(command, job=False)
         if name == "fetch":
             command.add_argument("--output", type=Path, required=True)
+    add_report_parser(actions)
     return commands
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
+        if args.command == "report":
+            print(run_report(args))
+            return 0
         if args.command == "validate":
             validate_experiment(args.job)
             print(f"valid {args.job}")

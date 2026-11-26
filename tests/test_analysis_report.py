@@ -1,0 +1,184 @@
+import csv
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from agentic_eval.analysis.rows import PairOutcome
+from agentic_eval.analysis.stats import (
+    coverage,
+    mcnemar_exact,
+    paired_bootstrap_ci,
+    wilson,
+    win_summary,
+)
+from agentic_eval.cli import main
+
+
+def dump(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+
+
+def csv_rows(path: Path) -> list[dict]:
+    with path.open(newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def trial(run, agent, task, rewards, trajectory=None):
+    directory = run / "logs" / "job" / f"{agent}-{task}"
+    dump(
+        directory / "result.json",
+        {
+            "task_name": task,
+            "trial_name": directory.name,
+            "source": "datasets-0",
+            "config": {"agent": {"name": agent, "model_name": "model"}, "attempt": 0},
+            "agent_result": {
+                "n_input_tokens": 0,
+                "n_output_tokens": 0,
+                "n_cache_tokens": 0,
+                "metadata": {"router": {"k": 3}},
+            },
+            "verifier_result": {"rewards": rewards} if rewards is not None else None,
+            "exception_info": {"exception_type": "Timeout"} if rewards is None else None,
+            "started_at": "2026-01-01T00:00:00Z",
+            "finished_at": "2026-01-01T00:01:00Z",
+            "agent_execution": {
+                "started_at": "2026-01-01T00:00:00Z",
+                "finished_at": "2026-01-01T00:00:30Z",
+            },
+        },
+    )
+    dump(directory / "verifier" / "details.json", {"benchmark": "qa", "category": "radio"})
+    if trajectory is not None:
+        dump(directory / "agent" / "trajectory.json", trajectory)
+
+
+def test_report_on_harbor_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    run = tmp_path / "run"
+    out = tmp_path / "report"
+    trajectory = {
+        "steps": [
+            {"source": "user", "step_id": 1},
+            {
+                "source": "agent",
+                "step_id": 2,
+                "metrics": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "cached_tokens": 0,
+                    "extra": {"thoughts_tokens": 2, "latency_s": 2, "ttft_s": 0.3, "kind": "chat"},
+                },
+            },
+        ]
+    }
+    trial(run, "a", "won", {"reward": 1}, trajectory)
+    trial(run, "b", "won", {"reward": 0})
+    trial(run, "a", "tied", {"reward": 0})
+    trial(run, "b", "tied", {"reward": 0})
+    trial(run, "a", "unscored", None)
+    trial(run, "a", "open", {"answered": 1})
+    dump(run / "logs" / "job" / "result.json", {"stats": {}})
+    broken = run / "logs" / "job" / "broken" / "result.json"
+    broken.parent.mkdir()
+    broken.write_text("{")
+    controller = run / "evaluation" / ".controller"
+    dump(controller / "hardware-1.json", {"job_id": "123", "attempt": 1, "gpus": [{}]})
+    (controller / "gpu-samples-1.csv").write_text(
+        "timestamp, index, uuid, utilization.gpu [%], memory.used [MiB], power.draw [W]\n"
+        "2026/01/01 00:00:00.000, 0, GPU-1, 42 %, 128 MiB, 230 W\n"
+    )
+    expected = tmp_path / "items.txt"
+    expected.write_text("qa/won\nqa/tied\nqa/unscored\nqa/open\nqa/unseen\n")
+    assert (
+        main(
+            [
+                "report",
+                str(run),
+                "--out",
+                str(out),
+                "--group",
+                "detail.category",
+                "--expected-items",
+                str(expected),
+                "--baseline",
+                '["b","model"]',
+            ]
+        )
+        == 0
+    )
+    assert str(out / "report.md") in capsys.readouterr().out
+    summary = json.loads((out / "report.json").read_text())
+    assert summary["job_results_skipped"] == summary["malformed_results_skipped"] == 1
+    assert "Plots skipped" in summary["plot_note"]
+    assert len(summary["tables"]) == 13
+    assert all((out / name).is_file() for name in summary["tables"].values())
+    a = next(row for row in summary["overall"] if row["system"] == '["a","model"]')
+    assert (a["n"], a["scored"], a["primary_scored"], a["passed"], a["errors"]) == (4, 3, 2, 1, 1)
+    assert a["accuracy"] == 0.5
+    assert a["accuracy_all_trials"] == pytest.approx(1 / 3)
+    assert a["missing_items"] == ["qa/unscored", "qa/unseen"]
+    rows = {row["trial_name"]: row for row in csv_rows(out / "trials.csv")}
+    assert rows["b-won"]["input_tokens"] == rows["b-won"]["output_tokens"] == ""
+    assert rows["a-won"]["input_tokens"] == "10"
+    assert rows["a-won"]["cache_tokens"] == "0"
+    assert rows["a-won"]["meta.router.k"] == "3"
+    assert rows["a-open"]["scored"] == "True"
+    assert rows["a-open"]["reward.answered"] == "1.0"
+    assert rows["a-open"]["score"] == ""
+    [call] = csv_rows(out / "calls.csv")
+    assert call["reasoning_tokens"] == "2"
+    assert call["latency_s"] == "2.0"
+    [sample] = csv_rows(out / "gpu_samples.csv")
+    assert sample["util_pct"] == "42.0"
+    assert sample["allocation_id"] == csv_rows(out / "allocations.csv")[0]["allocation_id"]
+    [pair] = csv_rows(out / "vs_baseline.csv")
+    assert (pair["wins"], pair["ties"], pair["losses"], pair["n"]) == ("1", "1", "0", "2")
+    assert float(pair["win_rate"]) == 0.75
+    assert float(pair["mean_difference"]) == 0.5
+
+
+def test_judge_csv_uses_requested_orientation(tmp_path):
+    run = tmp_path / "run"
+    out = tmp_path / "report"
+    trial(run, "a", "open", {"answered": 1})
+    trial(run, "b", "open", {"answered": 1})
+    path = tmp_path / "judge.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("item", "system_a", "system_b", "winner"))
+        writer.writerow(("qa/open", '["b","model"]', '["a","model"]', "b"))
+    assert main(["report", str(run), "--out", str(out), "--pairs", str(path)]) == 0
+    pairs = {row["system_a"]: row for row in csv_rows(out / "pairwise.csv")}
+    assert pairs['["a","model"]']["win_rate"] == "1.0"
+    assert pairs['["b","model"]']["win_rate"] == "0.0"
+
+
+def test_paired_statistics():
+    pairs = [
+        PairOutcome(str(i), "A", "B", result) for i, result in enumerate(["a", "a", "b", "tie"])
+    ]
+    result = win_summary(pairs)
+    assert result["win_rate"] == 0.625
+    assert result["decisive_rate"] == pytest.approx(2 / 3)
+    assert result["win_ci_low"] <= result["win_rate"] <= result["win_ci_high"]
+    assert win_summary(pairs[-1:])["decisive_rate"] is None
+    assert paired_bootstrap_ci([2, 3], [1, 2]) == (1, 1)
+    assert mcnemar_exact(0, 0) == 1
+    assert mcnemar_exact(5, 0) == 0.0625
+    assert mcnemar_exact(8, 2) == 0.109375
+
+
+def test_wilson_and_coverage():
+    assert wilson(0, 0) == (None, None)
+    assert wilson(0, 10) == pytest.approx((0, 0.2775328))
+    assert wilson(10, 10) == pytest.approx((0.7224672, 1))
+    assert wilson(5, 10) == pytest.approx((0.2365931, 0.7634069))
+    assert coverage(["a", "a", "unexpected"], ["a", "b"]) == {
+        "scored_cells": 1,
+        "expected_cells": 2,
+        "missing_items": ["b"],
+    }
