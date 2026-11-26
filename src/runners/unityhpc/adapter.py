@@ -9,6 +9,7 @@ import math
 import os
 import re
 from datetime import datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from runners.budget import Budget
@@ -75,6 +76,14 @@ class UnityRunner:
         )
 
     def declaration(self, request: ExecutionRequest) -> dict:
+        if task_list := request.environment.get("EVAL_TASK_LIST"):
+            path = Path(task_list)
+            if any(
+                fnmatchcase(parent.as_posix(), pattern)
+                for parent in (path, *path.parents)
+                for pattern in self.BUNDLE_EXCLUDES
+            ):
+                raise ValueError(f"task list is excluded from the Unity bundle: {task_list}")
         hw = request.hardware
         download_limit = self.client.max_download_bytes
         resources = {

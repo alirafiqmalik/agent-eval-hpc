@@ -11,9 +11,9 @@ from http.client import RemoteDisconnected
 from pathlib import Path
 from urllib.error import URLError
 
-from agentic_eval.jobs import validate_experiment
+from agentic_eval.jobs import add_selection_args, validate_experiment
 from agentic_eval.launch import post_run, unpack_run
-from agentic_eval.unity import request_for
+from agentic_eval.unity import submission_for
 from runners.discovery import load_runner
 from runners.interface import ExecutionNotFoundError
 from runners.unityhpc.client import ControllerError
@@ -160,11 +160,11 @@ def parser() -> argparse.ArgumentParser:
         )
         action.add_argument("job", type=Path)
         action.add_argument("--run-id", required=True)
-        action.add_argument("--runner-config", type=Path, required=True)
+        action.add_argument("--runner-config", type=Path)
+        add_selection_args(action)
         action.add_argument("--output", type=Path)
         action.add_argument("--poll-seconds", type=int, default=30)
-        if name == "run":
-            action.add_argument("--walltime-seconds", type=int)
+        action.add_argument("--walltime-seconds", type=int)
     return command
 
 
@@ -175,13 +175,26 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[1]
     job = args.job.resolve()
     output = args.output or job.parent / "output" / args.run_id
-    runner = load_runner(root, "unityhpc", args.runner_config)
+    submission = submission_for(
+        root,
+        args.run_id,
+        job=job,
+        variant=args.variant,
+        shard=args.shard,
+        task_list=args.task_list,
+        runner_config=args.runner_config,
+        walltime_seconds=args.walltime_seconds,
+    )
+    assert submission is not None
+    runner = load_runner(root, "unityhpc", submission.run.connection)
     if args.action == "run":
-        validate_experiment(job)
-        request = request_for(root, job, args.run_id, args.runner_config, args.walltime_seconds)
-        submit_with_retries(runner, request)
+        validate_experiment(job, run=submission.run)
+        submission.record()
+        submit_with_retries(runner, submission.request)
         print(f"submitted {args.run_id}", flush=True)
     campaign = wait_for_terminal(runner, args.run_id, args.poll_seconds)
+    if submission.receipt.is_file() and not runner.attest(submission.request, campaign)["matched"]:
+        raise ValueError("submission does not match the controller campaign")
     collect(runner, job, args.run_id, output, campaign)
     return 0
 

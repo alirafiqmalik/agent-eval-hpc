@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -14,30 +15,37 @@ import tarfile
 from pathlib import Path
 
 import yaml
+from harbor.models.job.config import JobConfig
 
-from agentic_eval.jobs import repository_root, validate_job
+from agentic_eval.jobs import CONFIG_ENV, EffectiveRun
 
 
-def _agent(experiment: Path) -> dict:
-    config = (
-        json.loads(os.environ["EVAL_AGENT_CONFIG"])
-        if os.environ.get("EVAL_AGENT_CONFIG")
-        else yaml.safe_load((experiment / "agent/agent-config.yaml").read_text())
-    )
+def _agent(experiment: Path, config: dict | None) -> dict:
+    if config is None:
+        config = (
+            json.loads(os.environ["EVAL_AGENT_CONFIG"])
+            if os.environ.get("EVAL_AGENT_CONFIG")
+            else yaml.safe_load((experiment / "agent/agent-config.yaml").read_text())
+        )
     if type(config) is not dict or not isinstance(config.get("model"), str) or not config["model"]:
         raise ValueError("agent-config.yaml requires a model id")
     return config
 
 
 def harbor_command(
-    job: Path, jobs_dir: Path, base_url: str | None, *, experiment: Path | None = None
+    job: Path,
+    jobs_dir: Path,
+    base_url: str | None,
+    *,
+    experiment: Path | None = None,
+    agent_config: dict | None = None,
 ) -> list[str]:
     """Build the Harbor invocation for this experiment."""
     harbor = shutil.which("harbor")
     if harbor is None:
         raise ValueError("harbor is not installed")
     experiment = experiment or job.resolve().parent
-    agent = _agent(experiment)
+    agent = _agent(experiment, agent_config)
     prompt = experiment / "agent/prompts/system.md"
     if not prompt.is_file():
         raise ValueError(f"missing system prompt: {prompt}")
@@ -98,82 +106,106 @@ def post_run(experiment: Path, run_dir: Path) -> None:
         raise ValueError(f"result summary failed: {summarize}")
 
 
-def stage_job(job: Path, staging_dir: Path, image: Path) -> Path:
-    """Copy Harbor tasks into writable output and point them at the built image."""
-    root = repository_root(job.resolve())
-    config = yaml.safe_load(job.read_text())
-    if override := os.environ.get("EVAL_JOB_CONFIG"):
-        # Campaigns can shard a normal Harbor config without modifying bundled source.
-        from harbor.models.job.config import JobConfig
+def _patch_image(destination: Path, image: Path) -> None:
+    for task_file in destination.rglob("task.toml"):
+        patched, count = re.subn(
+            r'(?m)^docker_image\s*=\s*"[^"]+\.sif"[ \t]*$',
+            lambda _: f'docker_image = "{image.resolve()}"',
+            task_file.read_text(),
+        )
+        if count != 1:
+            raise ValueError(f"expected one sandbox image in {task_file}")
+        task_file.chmod(task_file.stat().st_mode | stat.S_IWUSR)
+        task_file.write_text(patched)
 
-        config = json.loads(override)
-        JobConfig.model_validate(config)
-    for agent in config.get("agents", []):
-        if agent.get("model_name", "").startswith("hosted_vllm/"):
-            # LiteLLM's hosted_vllm provider uses its own credential name.
-            # Harbor resolves this reference at execution and scrubs the secret
-            # from artifacts; never serialize the ephemeral key into job YAML.
-            agent.setdefault("env", {}).setdefault("HOSTED_VLLM_API_KEY", "${OPENAI_API_KEY}")
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    for section in ("datasets", "tasks"):
-        for index, item in enumerate(config.get(section, [])):
-            if not isinstance(item, dict) or not item.get("path"):
+
+def stage_job(
+    job: Path, staging_dir: Path, image: Path | None = None, *, run: EffectiveRun | None = None
+) -> Path:
+    """Materialize the selected tasks and optionally point them at the allocation image."""
+    run = run or EffectiveRun.load(job)
+    config = copy.deepcopy(run.job)
+    harbor_job = JobConfig.model_validate(config)
+    if run.has_selection and (
+        harbor_job.tasks or any(not d.is_local() for d in harbor_job.datasets)
+    ):
+        raise ValueError("shard and task list require a job with only local datasets")
+    datasets = []
+    for index, (item, dataset) in enumerate(
+        zip(config.get("datasets", []), harbor_job.datasets, strict=True)
+    ):
+        if not dataset.is_local():
+            if "task_names" in item:
+                raise ValueError("cannot stage task_names for a remote dataset")
+            datasets.append(item)
+            continue
+        selected = run.dataset_tasks(dataset)
+        if not selected:
+            continue
+        destination = staging_dir / f"datasets-{index}"
+        if destination.exists():
+            shutil.rmtree(destination)
+        destination.mkdir(parents=True)
+        for task in selected:
+            shutil.copytree(task, destination / task.name)
+        if image is not None:
+            _patch_image(destination, image)
+        item["path"] = str(destination.resolve())
+        for applied in ("task_names", "exclude_task_names", "n_tasks"):
+            item.pop(applied, None)
+        datasets.append(item)
+    if harbor_job.datasets and not datasets and not harbor_job.tasks:
+        raise ValueError("task selection is empty across all datasets")
+    if "datasets" in config:
+        config["datasets"] = datasets
+    if image is not None:
+        for index, (item, task) in enumerate(
+            zip(config.get("tasks", []), harbor_job.tasks, strict=True)
+        ):
+            if task.path is None or task.git_url is not None:
                 continue
-            source = Path(item["path"])
-            if not source.is_absolute():
-                source = root / source
-            destination = staging_dir / f"{section}-{index}"
+            destination = staging_dir / f"tasks-{index}"
             if destination.exists():
                 shutil.rmtree(destination)
-            if source.is_dir():
-                selected = item.get("task_names") if section == "datasets" else None
-                if selected:
-                    destination.mkdir(parents=True)
-                    for name in selected:
-                        if Path(name).name != name or name in (".", ".."):
-                            raise ValueError(f"invalid task name: {name}")
-                        shutil.copytree(source / name, destination / name)
-                else:
-                    shutil.copytree(source, destination)
-                task_files = destination.rglob("task.toml")
-            else:
-                raise ValueError(f"task path is not a directory: {source}")
-            for task_file in task_files:
-                original = task_file.read_text()
-                patched, count = re.subn(
-                    r'(?m)^docker_image\s*=\s*"[^"]+\.sif"[ \t]*$',
-                    f'docker_image = "{image.resolve()}"',
-                    original,
-                )
-                if count != 1:
-                    raise ValueError(f"expected one sandbox image in {task_file}")
-                task_file.chmod(task_file.stat().st_mode | stat.S_IWUSR)
-                task_file.write_text(patched)
+            shutil.copytree(run.root / task.path, destination)
+            _patch_image(destination, image)
             item["path"] = str(destination.resolve())
+    for agent in config.get("agents", []):
+        if (agent.get("model_name") or "").startswith("hosted_vllm/"):
+            # Harbor resolves the allocation credential at execution time.
+            agent.setdefault("env", {}).setdefault("HOSTED_VLLM_API_KEY", "${OPENAI_API_KEY}")
+    staging_dir.mkdir(parents=True, exist_ok=True)
     staged_job = staging_dir / "job.yaml"
     staged_job.write_text(yaml.safe_dump(config, sort_keys=False))
     return staged_job
 
 
 def run_job(
-    job: Path, jobs_dir: Path, base_url: str | None = None, image: Path | None = None
+    job: Path,
+    jobs_dir: Path,
+    base_url: str | None = None,
+    image: Path | None = None,
+    *,
+    run: EffectiveRun | None = None,
 ) -> int:
     """Validate the job, run Harbor, then write logs and results."""
-    root = repository_root(job.resolve())
-    validate_job(job)
+    run = run or EffectiveRun.load(job)
+    run.validated_job()
+    job = run.path
     jobs_dir.mkdir(parents=True, exist_ok=True)
-    source_job = job
-    if image is not None:
-        job = stage_job(job, jobs_dir.parent / "staged", image)
-    experiment = source_job.resolve().parent
-    env = os.environ.copy()
-    pythonpath = [str(root / "src"), str(experiment / "tools")]
+    if image is not None or run.has_selection or run.environment.keys() & CONFIG_ENV.values():
+        job = stage_job(job, jobs_dir.parent / "staged", image, run=run).resolve()
+    experiment = run.path.parent
+    env = {**os.environ, **run.environment}
+    pythonpath = [str(run.root / "src"), str(experiment / "tools")]
     pythonpath.extend(env.get("PYTHONPATH", "").split(os.pathsep))
     env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(filter(None, pythonpath)))
     if base_url:
         env["OPENAI_BASE_URL"] = base_url
     status = subprocess.call(
-        harbor_command(job, jobs_dir, base_url, experiment=experiment), cwd=root, env=env
+        harbor_command(job, jobs_dir, base_url, experiment=experiment, agent_config=run.agent),
+        cwd=run.root,
+        env=env,
     )
     post_run(experiment, jobs_dir.parent)
     return status

@@ -51,8 +51,17 @@ def test_run_submits_then_collects_same_campaign(tmp_path, monkeypatch):
 
     runner = Runner()
     monkeypatch.setattr(unity_eval, "load_runner", lambda root, name, config: runner)
-    monkeypatch.setattr(unity_eval, "validate_experiment", lambda job: None)
-    monkeypatch.setattr(unity_eval, "request_for", lambda *args: "request")
+    from types import SimpleNamespace
+
+    receipt = tmp_path / "submit-args.json"
+    submission = SimpleNamespace(
+        run=SimpleNamespace(connection=tmp_path / "connection.yaml"),
+        request="request",
+        receipt=receipt,
+        record=lambda: calls.append(("record", "example")),
+    )
+    monkeypatch.setattr(unity_eval, "validate_experiment", lambda job, **kwargs: None)
+    monkeypatch.setattr(unity_eval, "submission_for", lambda *args, **kwargs: submission)
     monkeypatch.setattr(
         unity_eval,
         "wait_for_terminal",
@@ -77,7 +86,12 @@ def test_run_submits_then_collects_same_campaign(tmp_path, monkeypatch):
         )
         == 0
     )
-    assert calls == [("submit", "request"), ("wait", "example"), ("collect", "example")]
+    assert calls == [
+        ("record", "example"),
+        ("submit", "request"),
+        ("wait", "example"),
+        ("collect", "example"),
+    ]
 
 
 def test_wait_recovers_from_temporary_controller_failure(monkeypatch):

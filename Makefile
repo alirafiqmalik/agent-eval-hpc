@@ -7,7 +7,13 @@ EXPERIMENT ?= experiments/unityhpc-starter-experiment/job.yaml
 EXPERIMENT_DIR := $(patsubst %/,%,$(dir $(EXPERIMENT)))
 RUN_ID ?=
 WALLTIME_SECONDS ?=
-RUNNER_CONFIG ?= src/runners/unityhpc/connections/config.yaml
+RUNNER_CONFIG ?=
+VARIANT ?=
+SHARD ?=
+TASK_LIST ?=
+
+SELECTION_ARGS = $(if $(VARIANT),--variant "$(VARIANT)") $(if $(SHARD),--shard "$(SHARD)") $(if $(TASK_LIST),--task-list "$(TASK_LIST)")
+RUNNER_ARG = $(if $(RUNNER_CONFIG),--runner-config "$(RUNNER_CONFIG)")
 
 EVAL = $(UV) run --locked agentic-eval
 
@@ -39,25 +45,25 @@ check:
 	$(UV) run --locked ruff format --check .
 
 validate:
-	$(EVAL) validate "$(EXPERIMENT)"
+	$(EVAL) validate "$(EXPERIMENT)" $(SELECTION_ARGS)
 
 run: require-run
-	$(EVAL) run "$(EXPERIMENT)" --run-id "$(RUN_ID)"
+	$(EVAL) run "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(SELECTION_ARGS)
 
 require-run:
 	@test -n "$(RUN_ID)" || { printf '%s\n' 'Set RUN_ID to a new run identity, for example RUN_ID=starter-001.' >&2; exit 2; }
 
 submit: require-run
-	$(EVAL) submit "$(EXPERIMENT)" --run-id "$(RUN_ID)" --runner-config "$(RUNNER_CONFIG)" $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
+	$(EVAL) submit "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS) $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
 
 status: require-run
-	$(EVAL) status --run-id "$(RUN_ID)" --runner-config "$(RUNNER_CONFIG)"
+	$(EVAL) status --run-id "$(RUN_ID)" $(RUNNER_ARG)
 
 fetch: require-run
-	$(EVAL) fetch --run-id "$(RUN_ID)" --runner-config "$(RUNNER_CONFIG)" --output "$(EXPERIMENT_DIR)/output/$(RUN_ID)"
+	$(EVAL) fetch --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS) --output "$(EXPERIMENT_DIR)/output/$(RUN_ID)"
 
 evaluate: require-run
-	./scripts/run_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" --runner-config "$(RUNNER_CONFIG)" $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
+	./scripts/run_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS) $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
 
 collect: require-run
-	./scripts/collect_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" --runner-config "$(RUNNER_CONFIG)"
+	./scripts/collect_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS)
