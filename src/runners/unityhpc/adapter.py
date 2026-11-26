@@ -38,6 +38,7 @@ class UnityRunner:
         "experiments/*/output",
         "experiments/private/*/raw",
         "experiments/private/*/offline",
+        "experiments/private/*/notes",
         "experiments/*/sandbox/*.sif",
         "src/runners/unityhpc/connections/local.yaml",
         "AGENTS.md",

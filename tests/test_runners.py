@@ -540,6 +540,7 @@ def test_repository_gpu_profiles_match_their_allocations(tmp_path, monkeypatch):
         assert set(declaration["bundle"]["exclude"]) >= {
             "experiments/private/*/raw",
             "experiments/private/*/offline",
+            "experiments/private/*/notes",
         }
     hardware = yaml.safe_load((starter / "runner.yaml").read_text())["hardware"]
     runner = UnityRunner(connections / "config.yaml")
