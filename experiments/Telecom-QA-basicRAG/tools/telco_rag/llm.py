@@ -25,7 +25,8 @@ class ChatClient:
         self.http = httpx.AsyncClient(
             base_url=base_url.rstrip("/") + "/",
             headers={"Authorization": f"Bearer {api_key}"},
-            timeout=120.0,
+            # A request can wait in vLLM's queue before its first chunk arrives.
+            timeout=httpx.Timeout(600.0, connect=30.0),
         )
         self.model: str | None = None
 
