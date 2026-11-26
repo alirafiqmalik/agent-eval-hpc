@@ -1,5 +1,10 @@
 import json
+import os
+import shlex
+import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -7,7 +12,8 @@ import yaml
 
 from agentic_eval.cli import main
 from agentic_eval.jobs import EffectiveRun, validate_job
-from agentic_eval.launch import run_job, stage_job
+from agentic_eval.launch import main as launch
+from agentic_eval.launch import run_job, stage_job, unpack_run
 from agentic_eval.unity import request_for
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -123,8 +129,9 @@ def test_variant_job_keeps_bundled_task_filters_without_transporting_names(
     }
 
 
+@pytest.mark.parametrize("custom_staging", [False, True])
 def test_local_harbor_receives_effective_job_and_imports_experiment_tools(
-    job, tmp_path, monkeypatch
+    job, tmp_path, monkeypatch, custom_staging
 ):
     experiment = job.parent
     (experiment / "agent/prompts").mkdir()
@@ -150,7 +157,31 @@ def test_local_harbor_receives_effective_job_and_imports_experiment_tools(
     harbor.chmod(0o755)
     monkeypatch.setattr("agentic_eval.launch.shutil.which", lambda _: str(harbor))
     monkeypatch.setattr("agentic_eval.launch.post_run", lambda *_: None)
-    assert run_job(job, tmp_path / "output/logs", "http://localhost:8000/v1") == 0
+    jobs_dir = tmp_path / "output/logs"
+    if custom_staging:
+        staging_dir = tmp_path / "scratch/staged"
+        assert (
+            launch(
+                [
+                    str(job),
+                    "--jobs-dir",
+                    str(jobs_dir),
+                    "--staging-dir",
+                    str(staging_dir),
+                    "--base-url",
+                    "http://localhost:8000/v1",
+                ]
+            )
+            == 0
+        )
+        assert not (jobs_dir.parent / "staged").exists()
+    else:
+        staging_dir = jobs_dir.parent / "staged"
+        assert run_job(job, jobs_dir, "http://localhost:8000/v1") == 0
+    assert _selected(staging_dir / "job.yaml") == {
+        "datasets-0": {"a", "b", "c", "f", "z"},
+        "datasets-1": {"a"},
+    }
     assert json.loads((tmp_path / "harbor-output.json").read_text()) == [
         "experiment agent",
         "http://localhost:8000/v1",
@@ -243,3 +274,105 @@ def test_plan_rejects_non_string_prepare_command(job, tmp_path, capsys):
     variant.write_text("runner: {prepare_command: [python, prepare.py]}\n")
     assert main(["plan", str(job), "--run-id", "probe", "--variant", str(variant)]) == 2
     assert "prepare_command must be a string" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("terminate", [False, True], ids=["normal-exit", "sigterm"])
+def test_unity_archive_layout_with_and_without_scratch(job, tmp_path, monkeypatch, terminate):
+    experiment = job.parent
+    prompt = experiment / "agent/prompts/system.md"
+    prompt.parent.mkdir()
+    prompt.touch()
+    sandbox = experiment / "sandbox/sandbox.def"
+    sandbox.parent.mkdir()
+    sandbox.touch()
+    for task in experiment.rglob("task.toml"):
+        task.write_text('[environment]\ndocker_image = "sandbox.sif"\n')
+    with (experiment / "runner.yaml").open("a") as runner:
+        runner.write("prepare_command: 'echo prepared'\n")
+    for script_path, artifact in [
+        ("trajectory/export.py", "trajectory.jsonl"),
+        ("eval/summarize.py", "results/summary.json"),
+    ]:
+        script = experiment / "tools" / script_path
+        script.parent.mkdir(parents=True)
+        script.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            f"(Path(sys.argv[1]) / {artifact!r}).write_text('ok')\n"
+        )
+    script = tmp_path / "task.sh"
+    shutil.copyfile(ROOT / "src/runners/unityhpc/jobs/task.sh", script)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python3"
+    python.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
+    harbor = bin_dir / "harbor"
+    harbor.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\nfrom pathlib import Path\n"
+        "logs = Path(sys.argv[sys.argv.index('--jobs-dir') + 1])\n"
+        "config = Path(sys.argv[sys.argv.index('--config') + 1])\n"
+        "assert config == logs.parent / 'staged/job.yaml'\n"
+        "trial = logs / 'sample/trial'\n"
+        "trial.mkdir(parents=True)\n"
+        "(trial / 'result.json').write_text('{}')\n"
+        "marker = Path(os.environ['RUN_MARKER'])\n"
+        "pending = marker.with_suffix('.pending')\n"
+        "pending.write_text(str(logs.parent))\n"
+        "pending.rename(marker)\n"
+        f"if {terminate!r}:\n    os.execlp('sleep', 'sleep', '60')\n"
+    )
+    harbor.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.delenv("EVAL_RUNTIME_ROOT", raising=False)
+    monkeypatch.delenv("EVAL_MODEL_SERVER_MODE", raising=False)
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    invalid_scratch = tmp_path / "not-a-directory"
+    invalid_scratch.touch()
+    expected = {"logs/prepare.log", "logs/sample/trial/result.json", "results/runtime.json"}
+    if not terminate:
+        expected.update({"logs/trajectory.jsonl", "results/summary.json"})
+
+    for name, tmpdir in [("unset", None), ("invalid", invalid_scratch), ("local", scratch)]:
+        output = tmp_path / name
+        output.mkdir()
+        (output / "sandbox.sif").write_text("cached")
+        marker = output / "marker"
+        monkeypatch.setenv("HPC_OUTPUT_DIR", str(output))
+        monkeypatch.setenv("RUN_MARKER", str(marker))
+        if tmpdir is None:
+            monkeypatch.delenv("TMPDIR", raising=False)
+        else:
+            monkeypatch.setenv("TMPDIR", str(tmpdir))
+        with subprocess.Popen(["bash", str(script), str(job)]) as process:
+            try:
+                if terminate:
+                    deadline = time.monotonic() + 10
+                    while not marker.exists() and process.poll() is None:
+                        assert time.monotonic() < deadline, "Harbor did not start"
+                        time.sleep(0.01)
+                    process.terminate()
+                assert process.wait(timeout=10) == (143 if terminate else 0)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+        run_dir = Path(marker.read_text())
+        if tmpdir == scratch:
+            assert run_dir.parent == scratch
+            assert not (output / "logs/sample").exists()
+            assert not (output / "results/summary.json").exists()
+        else:
+            assert run_dir == output
+        fetched = tmp_path / f"fetched-{name}"
+        archive = fetched / "task-0/harbor-jobs.tar.gz"
+        archive.parent.mkdir(parents=True)
+        shutil.copyfile(output / archive.name, archive)
+        unpack_run(fetched)
+        assert {
+            path.relative_to(fetched).as_posix()
+            for path in fetched.rglob("*")
+            if path.is_file() and path != archive
+        } == expected
+        assert list(scratch.iterdir()) == []

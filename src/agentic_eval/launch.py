@@ -186,6 +186,7 @@ def run_job(
     base_url: str | None = None,
     image: Path | None = None,
     *,
+    staging_dir: Path | None = None,
     run: EffectiveRun | None = None,
 ) -> int:
     """Validate the job, run Harbor, then write logs and results."""
@@ -193,8 +194,13 @@ def run_job(
     run.validated_job()
     job = run.path
     jobs_dir.mkdir(parents=True, exist_ok=True)
-    if image is not None or run.has_selection or run.environment.keys() & CONFIG_ENV.values():
-        job = stage_job(job, jobs_dir.parent / "staged", image, run=run).resolve()
+    if (
+        staging_dir is not None
+        or image is not None
+        or run.has_selection
+        or run.environment.keys() & CONFIG_ENV.values()
+    ):
+        job = stage_job(job, staging_dir or jobs_dir.parent / "staged", image, run=run).resolve()
     experiment = run.path.parent
     env = {**os.environ, **run.environment}
     pythonpath = [str(run.root / "src"), str(experiment / "tools")]
@@ -216,10 +222,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one Harbor job into a logs directory")
     parser.add_argument("job", type=Path)
     parser.add_argument("--jobs-dir", type=Path, required=True)
+    parser.add_argument("--staging-dir", type=Path)
     parser.add_argument("--base-url")
     parser.add_argument("--image", type=Path)
     args = parser.parse_args(argv)
-    return run_job(args.job, args.jobs_dir, args.base_url, args.image)
+    return run_job(args.job, args.jobs_dir, args.base_url, args.image, staging_dir=args.staging_dir)
 
 
 def unpack_run(destination: Path) -> None:

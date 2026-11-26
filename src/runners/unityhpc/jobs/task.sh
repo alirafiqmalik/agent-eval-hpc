@@ -90,17 +90,59 @@ if [[ ! -s "${image}" ]]; then
 fi
 flock -u 9 2>/dev/null || true
 
-# Trial containers repeatedly read the image. Keep that traffic on node-local
-# scratch instead of the shared filesystem for the duration of this allocation.
-local_image_dir=""
-if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" ]]; then
-    local_image_dir=$(mktemp -d "${TMPDIR%/}/agentic-sfv-image.XXXXXXXX")
-    cp -- "${image}" "${local_image_dir}/sandbox.sif"
-    image="${local_image_dir}/sandbox.sif"
-fi
-
 server_script="${output_dir}/model-server.sh"
 mkdir -p "${output_dir}/logs" "${output_dir}/results"
+mode=""
+local_work_dir=""
+jobs_dir="${output_dir}/logs"
+launch_args=()
+server_pid=""
+harbor_pid=""
+cleanup_pid=""
+cleanup() {
+    status=$?
+    if [[ -n "${harbor_pid}" ]]; then
+        kill -- "-${harbor_pid}" 2>/dev/null || kill "${harbor_pid}" 2>/dev/null || true
+        wait "${harbor_pid}" 2>/dev/null || true
+    fi
+    if [[ "${mode}" == external ]]; then
+        printf '{"exit_code":%s}\n' "${status}" >"${output_dir}/worker-exit.json"
+        rm -f -- "${output_dir}/model-endpoint.env"
+    fi
+    if [[ -n "${cleanup_pid}" ]]; then
+        kill "${cleanup_pid}" >/dev/null 2>&1 || true
+        wait "${cleanup_pid}" 2>/dev/null || true
+    fi
+    if [[ -n "${server_pid}" ]]; then
+        kill "${server_pid}" >/dev/null 2>&1 || true
+        wait "${server_pid}" 2>/dev/null || true
+    fi
+    rm -f -- "${output_dir}/model-endpoint.env" "${output_dir}/model-endpoint.pending"
+    archive_paths=(-C "${output_dir}" logs results)
+    if [[ -n "${local_work_dir}" ]]; then
+        # Merge both roots under logs/ and results/ when the collector extracts.
+        archive_paths+=(-C "${local_work_dir}" logs results)
+    fi
+    tar -czf "${output_dir}/harbor-jobs.tar.gz" "${archive_paths[@]}" || true
+    if [[ -n "${local_work_dir}" ]]; then
+        rm -rf -- "${local_work_dir}"
+    fi
+    if [[ -f "${server_script}.model-dir" ]]; then
+        rm -rf -- "$(cat "${server_script}.model-dir")"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+
+if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" ]]; then
+    local_work_dir=$(cd -- "${TMPDIR}" >/dev/null && mktemp -d "$(pwd -P)/agentic-sfv-work.XXXXXXXX")
+    jobs_dir="${local_work_dir}/logs"
+    mkdir -p "${jobs_dir}" "${local_work_dir}/results"
+    launch_args+=(--staging-dir "${local_work_dir}/staged")
+    cp -- "${image}" "${local_work_dir}/sandbox.sif"
+    image="${local_work_dir}/sandbox.sif"
+fi
+
 export PYTHONPATH="${repo_root}/src:${experiment_dir}/tools${PYTHONPATH:+:${PYTHONPATH}}"
 "${python}" - "${experiment_dir}" "${server_script}" "${python}" <<'PY'
 import json
@@ -169,42 +211,10 @@ Path(str(sys.argv[2]) + ".model").write_text(model_path + "\n")
 PY
 mode=$(tr -d '[:space:]' < "${server_script}.mode")
 
-server_pid=""
-harbor_pid=""
-cleanup_pid=""
-cleanup() {
-    status=$?
-    if [[ -n "${harbor_pid}" ]]; then
-        kill "${harbor_pid}" >/dev/null 2>&1 || true
-        wait "${harbor_pid}" 2>/dev/null || true
-    fi
-    if [[ "${mode}" == external ]]; then
-        printf '{"exit_code":%s}\n' "${status}" >"${output_dir}/worker-exit.json"
-        rm -f -- "${output_dir}/model-endpoint.env"
-    fi
-    if [[ -n "${cleanup_pid}" ]]; then
-        kill "${cleanup_pid}" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "${server_pid}" ]]; then
-        kill "${server_pid}" >/dev/null 2>&1 || true
-        wait "${server_pid}" 2>/dev/null || true
-    fi
-    rm -f -- "${output_dir}/model-endpoint.env" "${output_dir}/model-endpoint.pending"
-    tar -C "${output_dir}" -czf "${output_dir}/harbor-jobs.tar.gz" logs results || true
-    if [[ -n "${local_image_dir}" ]]; then
-        rm -rf -- "${local_image_dir}"
-    fi
-    if [[ -f "${server_script}.model-dir" ]]; then
-        rm -rf -- "$(cat "${server_script}.model-dir")"
-    fi
-}
-trap cleanup EXIT
-
 if [[ -s "${output_dir}/prepare.sh" ]]; then
     bash -e -o pipefail "${output_dir}/prepare.sh" >"${output_dir}/logs/prepare.log" 2>&1
 fi
 
-launch_args=()
 if [[ "${mode}" == local ]]; then
     port=$(tr -d '[:space:]' < "${server_script}.port")
     rm -f -- "${output_dir}/model-endpoint.env"
@@ -240,26 +250,24 @@ elif [[ "${mode}" != none ]]; then
 fi
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
     /usr/bin/python3 "${repo_root}/src/runners/unityhpc/jobs/cleanup_stale.py" \
-        "${SLURM_JOB_ID}" "${output_dir}/logs" --apply --interval 30 \
+        "${SLURM_JOB_ID}" "${jobs_dir}" --apply --interval 30 \
         >>"${output_dir}/logs/apptainer-cleanup.log" 2>&1 &
     cleanup_pid=$!
 fi
 set +e
+# Give Harbor and its launcher a process group so cleanup can stop both.
+setsid "${python}" -m agentic_eval.launch "${job_config}" --jobs-dir "${jobs_dir}" "${launch_args[@]}" --image "${image}" &
+harbor_pid=$!
 if [[ "${mode}" == local ]]; then
-    "${python}" -m agentic_eval.launch "${job_config}" --jobs-dir "${output_dir}/logs" "${launch_args[@]}" --image "${image}" &
-    harbor_pid=$!
     wait -n -p finished_pid "${server_pid}" "${harbor_pid}"
     status=$?
     if [[ "${finished_pid:-}" != "${harbor_pid}" ]]; then
         printf '%s\n' 'owned model server stopped during evaluation' >&2
-        kill "${harbor_pid}" 2>/dev/null || true
-        wait "${harbor_pid}" 2>/dev/null || true
-        status=1
+        exit 1
     fi
-    harbor_pid=""
 else
-    "${python}" -m agentic_eval.launch "${job_config}" --jobs-dir "${output_dir}/logs" "${launch_args[@]}" --image "${image}"
+    wait "${harbor_pid}"
     status=$?
 fi
-set -e
+harbor_pid=""
 exit "${status}"
