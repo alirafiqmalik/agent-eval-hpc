@@ -1,7 +1,7 @@
 import csv
 import json
 from argparse import ArgumentParser, Namespace
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 from .collect import collect
@@ -115,7 +115,30 @@ def write_report(
     scorecard = scorecards(trials, group) if group else overall
     category_fields = ("detail.benchmark", "detail.category")
     categories = scorecards(trials, category_fields)
-    pairwise = compare(trials, read_pairs(pairs) if pairs else None)
+    judged = None
+    if pairs is not None:
+        judged = read_pairs(pairs)
+    if judged is not None and system == ("agent", "model"):
+        aliases = group_by(
+            (row for row in trials if row["model"] and row["agent"]),
+            lambda row: f"{row['model']}|{row['agent']}",
+        )
+        names = {alias: {row["system"] for row in rows} for alias, rows in aliases.items()}
+        resolved = {
+            alias: next(iter(matches))
+            for alias, matches in names.items()
+            if len(matches) == 1 and alias not in systems
+        }
+        judged = [
+            replace(
+                pair,
+                system_a=resolved.get(pair.system_a, pair.system_a),
+                system_b=resolved.get(pair.system_b, pair.system_b),
+            )
+            for pair in judged
+        ]
+        baseline = resolved.get(baseline, baseline)
+    pairwise = compare(trials, judged)
     if (
         baseline is not None
         and baseline not in systems

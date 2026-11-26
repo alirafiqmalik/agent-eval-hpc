@@ -1,0 +1,160 @@
+import json
+import os
+import subprocess
+import sys
+
+from test_analysis_report import csv_rows, dump
+from test_telco_rag_index import TOOLS
+
+from agentic_eval.cli import main
+
+ITEMS = ("deepspecs-000", "deepspecs-001", "deepspecs-002")
+MODEL = "Synthetic/model"
+ANCHOR = "Qwen/Qwen3-32B"
+CONDITIONS = ("closed-book", "basic-rag", "telco-rag")
+
+
+def make_synthetic_round(root, private):
+    run = root / "qa"
+    (private / "offline").mkdir(parents=True)
+    rows = [{"id": item, "question": "What link?", "reference": "The blue link."} for item in ITEMS]
+    (private / "offline/deepspecs.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows)
+    )
+    for item, groups in (
+        (ITEMS[0], {MODEL: CONDITIONS, ANCHOR: ("closed-book",)}),
+        (ITEMS[1], {MODEL: ("closed-book", "basic-rag"), ANCHOR: ("closed-book",)}),
+    ):
+        for model, conditions in groups.items():
+            for condition in conditions:
+                trial = run / "logs" / "job" / f"{item}-{model.replace('/', '-')}-{condition}"
+                dump(
+                    trial / "result.json",
+                    {
+                        "config": {"agent": {"model_name": model}},
+                        "agent_info": {"name": condition},
+                        "task_name": item,
+                        "trial_name": trial.name,
+                    },
+                )
+                dump(trial / "agent/answer.json", {"text": "The blue link. ```"})
+                dump(trial / "verifier/details.json", {"id": item, "benchmark": "deepspecs"})
+    round_path = private / "judge/round1"
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "judge/make_tasks.py"),
+            str(run),
+            "--round",
+            "round1",
+            "--private-dir",
+            str(private),
+        ],
+        check=True,
+    )
+    return run, round_path
+
+
+def oracle(task, logs):
+    subprocess.run(
+        [str(task / "solution/solve.sh")],
+        env={**os.environ, "TELECOM_LOGS_DIR": str(logs)},
+        check=True,
+    )
+    grader(task, logs)
+    assert json.loads((logs / "verifier/reward.json").read_text()) == {"reward": 1.0}
+
+
+def grader(task, logs):
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(task / "tests/grade.py"),
+            "--logs",
+            str(logs),
+            "--tests",
+            str(task / "tests"),
+        ],
+        check=True,
+    )
+
+
+def test_generated_tasks_oracle_outcomes_and_report(tmp_path, monkeypatch):
+    run, round_path = make_synthetic_round(tmp_path, tmp_path / "private")
+    task = round_path / ITEMS[0]
+    instruction = (task / "instruction.md").read_text()
+    assert instruction.count("```") == 2
+    assert MODEL not in instruction and ANCHOR not in instruction
+    payload = json.loads(instruction.splitlines()[1])
+    assert all(set(candidate) == {"label", "text"} for candidate in payload["candidates"])
+    assert payload["candidates"][0]["text"].endswith("```")
+    expected = json.loads((task / "tests/expected.json").read_text())
+    assert set(expected["systems"]) == {"c01", "c02", "c03", "c04"}
+    pairs = {frozenset(expected["systems"][c] for c in pair) for pair in payload["comparisons"]}
+    assert len(pairs) == 6
+    assert frozenset((f"{MODEL}|basic-rag", f"{MODEL}|telco-rag")) in pairs
+    assert sum(f"{ANCHOR}|closed-book" in pair for pair in pairs) == 3
+    manifest = json.loads((round_path / "manifest.json").read_text())
+    assert manifest["tasks"] == 2
+    assert manifest["missing_by_system"][f"{MODEL}|telco-rag"] == 2
+    assert manifest["missing_by_item"][ITEMS[1]] == [
+        f"{ANCHOR}|basic-rag",
+        f"{ANCHOR}|telco-rag",
+        f"{MODEL}|telco-rag",
+    ]
+
+    judge_run = tmp_path / "judge-run"
+    for directory in sorted(round_path.glob("deepspecs-*")):
+        oracle(directory, judge_run / "logs/job" / directory.name)
+
+    logs = judge_run / "logs/job" / ITEMS[0]
+    path = logs / "agent/judgments.json"
+    judgments = json.loads(path.read_text())
+    judgments["pairs"][1]["verdict"] = "A"
+    judgments["pairs"][3]["verdict"] = None
+    judgments["pointwise"][0]["score"] = True
+    dump(path, judgments)
+    grader(task, logs)
+    assert json.loads((logs / "verifier/reward.json").read_text())["reward"] == 14 / 16
+
+    out = tmp_path / "out"
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "judge/outcomes.py"),
+            str(judge_run),
+            "--out",
+            str(out),
+        ],
+        check=True,
+    )
+    rows = csv_rows(out / "pairs.csv")
+    assert len(rows) == 9
+    assert {row["position_consistent"] for row in rows if row["winner"] == "tie"} == {"False", ""}
+    assert len(csv_rows(out / "pointwise.csv")) == 6
+    summary = json.loads((out / "judge-summary.json").read_text())
+    assert summary["position_consistency_rate"] == 7 / 8
+    assert summary["parse_failures"] == {"pairwise": 1, "pointwise": 1}
+    assert summary["systems"][f"{MODEL}|basic-rag"]["vs_anchor"]["win_rate"] is not None
+
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    report = tmp_path / "report"
+    assert (
+        main(
+            [
+                "report",
+                str(run),
+                "--out",
+                str(report),
+                "--pairs",
+                str(out / "pairs.csv"),
+                "--baseline",
+                f"{ANCHOR}|closed-book",
+            ]
+        )
+        == 0
+    )
+    report_pairs = csv_rows(report / "vs_baseline.csv")
+    assert len(report_pairs) == 3
+    assert {row["system_b"] for row in report_pairs} == {f'["closed-book","{ANCHOR}"]'}
