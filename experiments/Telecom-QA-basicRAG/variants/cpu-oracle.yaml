@@ -1,0 +1,11 @@
+# Harbor's oracle agent needs no model server and no GPU.
+runner:
+  hardware:
+    id: unity-cpu-telecom-qa-v1
+    gpu_count: 0
+    allocated_cpus: 16
+    allocated_memory_mb: 32768
+  walltime_seconds: 7200
+  prepare_command: ""
+  model_server:
+    mode: none

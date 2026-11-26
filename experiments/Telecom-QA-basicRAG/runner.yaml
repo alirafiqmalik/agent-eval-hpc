@@ -1,12 +1,20 @@
+# Qwen3-4B on one L40S (46068 MiB measured by the controller). Variants change the model,
+# GPU count and vLLM flags. vLLM keeps 85% of GPU memory; the Harbor process holds the
+# embedder and the 1.1 GB index on GPU 0 in the rest.
 hardware:
-  id: unity-a100-80g-v1
+  id: unity-l40s-telecom-qa-v1
   gpu_count: 1
-  gpu_name: NVIDIA A100-SXM4-80GB
-  gpu_memory_mb: 81920
-  allocated_cpus: 8
-  allocated_memory_mb: 131072
-walltime_seconds: 14400
+  gpu_name: NVIDIA L40S
+  gpu_memory_mb: 46068
+  allocated_cpus: 16
+  allocated_memory_mb: 98304
+walltime_seconds: 7200
+prepare_command: "{python} -m telco_rag.prepare"
 model_server:
   port: 8000
   context_length: 9216
-  command: vllm serve {model} --port {port} --max-model-len {context_length} --enable-prefix-caching
+  command: >-
+    vllm serve {model} --revision 1cfa9a7208912126459214e8b04321603b3df60c
+    --port {port} --max-model-len {context_length} --dtype bfloat16
+    --gpu-memory-utilization 0.85 --max-num-seqs 64 --enable-prefix-caching
+    --reasoning-parser qwen3 --generation-config vllm

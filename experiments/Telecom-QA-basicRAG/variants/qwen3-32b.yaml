@@ -1,0 +1,23 @@
+# Two L40S with tensor parallelism: 61 GiB of BF16 weights split across 2 x 46 GiB.
+agent:
+  model: Qwen/Qwen3-32B
+job:
+  agents:
+    - import_path: telco_rag.agent:ClosedBookAgent
+      model_name: Qwen/Qwen3-32B
+    - import_path: telco_rag.agent:BasicRagAgent
+      model_name: Qwen/Qwen3-32B
+    - import_path: telco_rag.agent:TelcoRagAgent
+      model_name: Qwen/Qwen3-32B
+runner:
+  hardware:
+    id: unity-l40s-x2-telecom-qa-v1
+    gpu_count: 2
+    allocated_cpus: 16
+    allocated_memory_mb: 131072
+  model_server:
+    command: >-
+      vllm serve {model} --revision 9216db5781bf21249d130ec9da846c4624c16137
+      --port {port} --max-model-len {context_length} --dtype bfloat16
+      --tensor-parallel-size 2 --gpu-memory-utilization 0.85 --max-num-seqs 32
+      --enable-prefix-caching --reasoning-parser qwen3 --generation-config vllm

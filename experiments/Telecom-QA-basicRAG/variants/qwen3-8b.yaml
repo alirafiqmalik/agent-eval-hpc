@@ -1,0 +1,19 @@
+agent:
+  model: Qwen/Qwen3-8B
+job:
+  agents:
+    - import_path: telco_rag.agent:ClosedBookAgent
+      model_name: Qwen/Qwen3-8B
+    - import_path: telco_rag.agent:BasicRagAgent
+      model_name: Qwen/Qwen3-8B
+    - import_path: telco_rag.agent:TelcoRagAgent
+      model_name: Qwen/Qwen3-8B
+runner:
+  hardware:
+    id: unity-l40s-telecom-qa-v1
+  model_server:
+    command: >-
+      vllm serve {model} --revision b968826d9c46dd6066d109eabc6255188de91218
+      --port {port} --max-model-len {context_length} --dtype bfloat16
+      --gpu-memory-utilization 0.85 --max-num-seqs 48 --enable-prefix-caching
+      --reasoning-parser qwen3 --generation-config vllm
