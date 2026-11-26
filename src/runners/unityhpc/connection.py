@@ -11,7 +11,14 @@ CONNECTIONS = Path(__file__).resolve().parent / "connections"
 # Settings that differ per user or per device. They live in connections/local.yaml,
 # never in the tracked hardware profiles.
 LOCAL_KEYS = frozenset(
-    {"controller_url", "runtime_root", "server_runtime_root", "model_cache", "workspace_lease"}
+    {
+        "controller_url",
+        "runtime_root",
+        "server_runtime_root",
+        "model_cache",
+        "workspace_lease",
+        "data_root",
+    }
 )
 ENVIRONMENT = {
     "controller_url": "UNITYHPC_CONTROLLER_URL",

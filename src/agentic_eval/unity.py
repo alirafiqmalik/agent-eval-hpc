@@ -18,6 +18,8 @@ def load_runner_request(job_path: Path, runner_config: Path) -> tuple[dict, int,
     experiment = yaml.safe_load((job_path.parent / "runner.yaml").read_text())
     if type(experiment) is not dict:
         raise ValueError("runner.yaml must be a mapping")
+    if "prepare_command" in experiment and not isinstance(experiment["prepare_command"], str):
+        raise ValueError("runner.yaml prepare_command must be a string")
     hardware = experiment.get("hardware")
     if type(hardware) is not dict or any(key not in hardware for key in HARDWARE_KEYS):
         raise ValueError("runner.yaml requires a hardware mapping")

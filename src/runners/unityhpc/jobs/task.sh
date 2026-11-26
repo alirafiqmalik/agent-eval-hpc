@@ -98,13 +98,14 @@ fi
 
 server_script="${output_dir}/model-server.sh"
 mkdir -p "${output_dir}/logs" "${output_dir}/results"
-export PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"
-"${python}" - "${experiment_dir}" "${server_script}" <<'PY'
+export PYTHONPATH="${repo_root}/src:${experiment_dir}/tools${PYTHONPATH:+:${PYTHONPATH}}"
+"${python}" - "${experiment_dir}" "${server_script}" "${python}" <<'PY'
 import json
 import importlib.metadata
 import os
 import sys
 import shutil
+import shlex
 import tempfile
 from pathlib import Path
 
@@ -116,6 +117,12 @@ agent = yaml.safe_load((experiment / "agent/agent-config.yaml").read_text())
 runner = yaml.safe_load((experiment / "runner.yaml").read_text())
 agent = json.loads(os.environ.get("EVAL_AGENT_CONFIG", "null")) or agent
 runner = json.loads(os.environ.get("EVAL_RUNNER_CONFIG", "null")) or runner
+prepare = runner.get("prepare_command", "")
+if prepare:
+    prepare = prepare.replace("{python}", shlex.quote(sys.argv[3])).replace(
+        "{experiment}", shlex.quote(str(experiment))
+    )
+(Path(sys.argv[2]).parent / "prepare.sh").write_text(prepare)
 versions = {}
 for package in ("harbor", "vllm", "torch", "transformers"):
     try:
@@ -190,6 +197,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -s "${output_dir}/prepare.sh" ]]; then
+    bash -e -o pipefail "${output_dir}/prepare.sh" >"${output_dir}/logs/prepare.log" 2>&1
+fi
+
 launch_args=()
 if [[ "${mode}" == local ]]; then
     port=$(tr -d '[:space:]' < "${server_script}.port")
@@ -224,7 +235,6 @@ elif [[ "${mode}" != none ]]; then
     printf '%s\n' "Unknown model server mode: ${mode}" >&2
     exit 1
 fi
-export PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
     /usr/bin/python3 "${repo_root}/src/runners/unityhpc/jobs/cleanup_stale.py" \
         "${SLURM_JOB_ID}" "${output_dir}/logs" --apply --interval 30 \

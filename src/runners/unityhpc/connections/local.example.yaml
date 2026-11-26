@@ -18,3 +18,7 @@ workspace_lease:
   duration_days: 30
 # Optional. ARM GPU (gh200) profiles only: the runtime for the model server.
 server_runtime_root: /work/<pi_group>/<user>/agentic-sfv-arm-runtime
+
+# Optional. Absolute path on Unity to shared experiment data and derived indexes.
+# Exported to the allocation as EVAL_DATA_ROOT.
+# data_root: /work/<pi_group>/<user>/eval-data

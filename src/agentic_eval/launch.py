@@ -72,7 +72,11 @@ def harbor_command(
         command.extend(["--ak", f"version={version}"])
     if max_output_tokens := agent.get("max_output_tokens"):
         command.extend(["--ae", f"QWEN_CODE_MAX_OUTPUT_TOKENS={max_output_tokens}"])
-    if base_url and all(a.get("name") == "qwen-coder" for a in job_config.get("agents", [])):
+    if (
+        base_url
+        and job_config.get("agents")
+        and all(a.get("name") == "qwen-coder" for a in job_config["agents"])
+    ):
         # Harbor reads the allocation's private OPENAI_API_KEY from its
         # environment. An explicit key here would override that credential.
         command.extend(["--ak", f"base_url={base_url}"])
@@ -161,10 +165,17 @@ def run_job(
     source_job = job
     if image is not None:
         job = stage_job(job, jobs_dir.parent / "staged", image)
+    experiment = source_job.resolve().parent
+    env = os.environ.copy()
+    pythonpath = [str(root / "src"), str(experiment / "tools")]
+    pythonpath.extend(env.get("PYTHONPATH", "").split(os.pathsep))
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(filter(None, pythonpath)))
+    if base_url:
+        env["OPENAI_BASE_URL"] = base_url
     status = subprocess.call(
-        harbor_command(job, jobs_dir, base_url, experiment=source_job.resolve().parent), cwd=root
+        harbor_command(job, jobs_dir, base_url, experiment=experiment), cwd=root, env=env
     )
-    post_run(source_job.resolve().parent, jobs_dir.parent)
+    post_run(experiment, jobs_dir.parent)
     return status
 
 

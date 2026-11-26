@@ -244,3 +244,51 @@ def test_cluster_entrypoint_serves_the_model_then_runs_harbor():
     assert "agentic_eval.launch" in script
     assert "${output_dir}/logs" in script
     assert "--env" in launch and "singularity" in launch
+
+
+def test_prepare_runs_with_runtime_environment_and_preserves_failure_log(tmp_path, monkeypatch):
+    import shutil
+
+    root = tmp_path / "repo"
+    experiment = root / "experiments/sample experiment"
+    (root / "pyproject.toml").parent.mkdir()
+    (root / "pyproject.toml").touch()
+    (root / "src").symlink_to(ROOT / "src", target_is_directory=True)
+    script = root / "task.sh"
+    shutil.copyfile(ROOT / "src/runners/unityhpc/jobs/task.sh", script)
+    (experiment / "agent").mkdir(parents=True)
+    (experiment / "agent/agent-config.yaml").write_text("model: sample\n")
+    (experiment / "sandbox").mkdir()
+    (experiment / "sandbox/sandbox.def").touch()
+    (experiment / "tools").mkdir()
+    (experiment / "tools/sample.py").write_text("VALUE = 'imported'\n")
+    (experiment / "prepare.py").write_text(
+        "import os, sys, sample\n"
+        "print(sample.VALUE, os.getcwd(), sys.executable, "
+        "os.environ['EVAL_DATA_ROOT'], os.environ['HF_HOME'], sep='\\n')\n"
+        "sys.exit(13)\n"
+    )
+    (experiment / "runner.yaml").write_text(
+        "model_server: {mode: none}\nprepare_command: '{python} {experiment}/prepare.py'\n"
+    )
+    (experiment / "job.yaml").touch()
+    runtime = tmp_path / "runtime env"
+    runtime_bin = runtime / ".venv/bin"
+    runtime.mkdir()
+    (runtime / ".venv").symlink_to(Path(sys.executable).parent.parent)
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "sandbox.sif").write_text("cached")
+    monkeypatch.setenv("EVAL_RUNTIME_ROOT", str(runtime))
+    monkeypatch.setenv("EVAL_DATA_ROOT", "/work/data")
+    monkeypatch.setenv("HPC_OUTPUT_DIR", str(output))
+    result = subprocess.run(["bash", str(script), str(experiment / "job.yaml")], check=False)
+    assert result.returncode == 13
+    assert (output / "logs/prepare.log").read_text().splitlines() == [
+        "imported",
+        str(root),
+        str(runtime_bin / "python"),
+        "/work/data",
+        str(runtime / "hf"),
+    ]
+    assert (output / "harbor-jobs.tar.gz").is_file()

@@ -35,6 +35,8 @@ class UnityRunner:
         ".ruff_cache",
         "artifacts",
         "experiments/*/output",
+        "experiments/private/*/raw",
+        "experiments/private/*/offline",
         "experiments/*/sandbox/*.sif",
         "src/runners/unityhpc/connections/local.yaml",
         "AGENTS.md",
@@ -82,7 +84,12 @@ class UnityRunner:
             "walltime_seconds": request.walltime_seconds,
             "partitions": self.config["partitions" if hw["gpu_count"] else "cpu_partitions"],
         }
-        if hw["gpu_count"]:
+        if hw["gpu_count"] > 0:
+            gpu_type = self.config["gpu_type"]
+            gpu_tokens = set(re.findall(r"[a-z0-9]+", gpu_type.lower()))
+            name_tokens = set(re.findall(r"[a-z0-9]+", hw["gpu_name"].lower()))
+            if not gpu_tokens or not gpu_tokens <= name_tokens:
+                raise ValueError(f"connection gpu_type {gpu_type} does not match {hw['gpu_name']}")
             resources.update(
                 gpu_type=self.config["gpu_type"],
                 constraint=self.config["constraint"],
@@ -113,6 +120,8 @@ class UnityRunner:
             "outputs": list(request.outputs),
             "depends_on": [],
         }
+        if data_root := self.config.get("data_root"):
+            task["env"]["EVAL_DATA_ROOT"] = data_root
         if any(k.startswith("HPC_") for k in task["env"]):
             raise ValueError("controller-owned environment cannot be overridden")
         tasks = [task]
@@ -163,6 +172,7 @@ class UnityRunner:
         return self.client.json("POST", "/api/v1/campaigns/plan", self.declaration(request))
 
     def submit(self, request: ExecutionRequest) -> dict:
+        declaration = self.declaration(request)
         self.budget.reserve(
             request.id,
             request.hardware["gpu_count"],
@@ -170,9 +180,7 @@ class UnityRunner:
             request.max_attempts,
         )
         try:
-            return self.client.json("POST", "/api/v1/campaigns", self.declaration(request))[
-                "campaign"
-            ]
+            return self.client.json("POST", "/api/v1/campaigns", declaration)["campaign"]
         except ControllerError as exc:
             if exc.status in (400, 403, 404, 422):
                 self.budget.release_unsubmitted(request.id)
