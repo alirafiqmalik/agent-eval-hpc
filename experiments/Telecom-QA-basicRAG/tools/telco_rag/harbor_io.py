@@ -36,8 +36,8 @@ def write_trajectory(agent: BaseAgent, model: str | None, calls: list[Call]) -> 
                 ),
                 extra={
                     "kind": call.kind,
-                    "e2e_seconds": call.e2e_seconds,
-                    "ttft_seconds": call.ttft_seconds,
+                    "latency_s": call.e2e_seconds,
+                    "ttft_s": call.ttft_seconds,
                     "finish_reason": call.finish_reason,
                     "sampling": call.sampling,
                 },

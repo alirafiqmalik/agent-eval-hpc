@@ -164,7 +164,7 @@ def test_harbor_agents(
         assert (request["temperature"], request["top_p"], request["top_k"]) == (0.7, 0.8, 20)
         assert step.metrics.cached_tokens == 7
         assert step.extra["finish_reason"] == "stop"
-        assert 0 < step.extra["ttft_seconds"] <= step.extra["e2e_seconds"]
+        assert 0 < step.extra["ttft_s"] <= step.extra["latency_s"]
 
     final_prompt = endpoint[-1]["messages"][0]["content"]
     assert "1: Wrong\n2: Right" in final_prompt

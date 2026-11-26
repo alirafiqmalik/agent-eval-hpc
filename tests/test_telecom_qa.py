@@ -217,6 +217,7 @@ def test_summary_requires_scores_for_all_locked_cells(tmp_path):
     summary.summarize(tmp_path)
     report = json.loads(path.read_text())
     assert report["complete"] is True
+    assert (report["expected_total"], report["total"], report["passed"]) == (3, 3, 1)
     assert report["by_agent"]["closed-book"]["teleqna"] == {
         "expected": 2,
         "scored": 2,

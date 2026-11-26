@@ -80,7 +80,13 @@ def summarize(run_dir):
                     }
                 )
 
+    cells = [cell for benchmarks in groups.values() for cell in benchmarks.values()]
     summary = {
+        # The shared collector requires every expected cell to be scored.
+        "expected_total": sum(cell["expected"] for cell in cells),
+        "total": sum(cell["scored"] for cell in cells),
+        "passed": sum(cell.get("reward", 0) for cell in cells),
+        "errors": sum(cell["missing"] for cell in cells),
         "complete": bool(groups) and not missing and not missing_locks,
         "by_agent": groups,
         "missing": missing,
