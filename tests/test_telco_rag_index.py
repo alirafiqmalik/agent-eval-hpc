@@ -75,6 +75,7 @@ def test_prepare_and_search(telco_tools, tiny_corpus, tmp_path, monkeypatch, cap
     from telco_rag.index import SearchIndex
 
     fake = FakeEmbedder(torch)
+    monkeypatch.setenv("TELCO_RAG_ALLOW_CPU_INDEX", "1")
     monkeypatch.setattr(prepare, "DB_SHA256", prepare.sha256(tiny_corpus))
     monkeypatch.setattr(prepare, "ensure_embedder", lambda: None)
     monkeypatch.setattr(embedder, "QwenEmbedder", lambda: fake)
@@ -89,3 +90,13 @@ def test_prepare_and_search(telco_tools, tiny_corpus, tmp_path, monkeypatch, cap
     assert index.search(vector, 1)[0] in [(1, 1.0), (2, 1.0)]
     assert index.search(vector, 10, {"22"}) == [(0, 0.0)]
     assert index.search(vector, 10, {"25"}) == []
+
+
+def test_prepare_refuses_a_cpu_index_build_on_a_gpu_job(telco_tools, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from telco_rag import prepare
+
+    monkeypatch.delenv("TELCO_RAG_ALLOW_CPU_INDEX", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA is unavailable"):
+        prepare.require_gpu()

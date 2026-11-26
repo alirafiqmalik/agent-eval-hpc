@@ -82,6 +82,17 @@ def build_index(database: Path, directory: Path, embedder: Embedder) -> None:
     (directory / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
 
+def require_gpu() -> None:
+    """Embedding 271,544 chunks on CPU takes days; fail the allocation in seconds instead."""
+    import torch
+
+    if os.environ.get("TELCO_RAG_ALLOW_CPU_INDEX") != "1" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is unavailable on this node, so the index build stops here. "
+            "Set TELCO_RAG_ALLOW_CPU_INDEX=1 to build on CPU anyway."
+        )
+
+
 def prepare(root: Path) -> Path:
     from .embedder import QwenEmbedder
 
@@ -95,6 +106,7 @@ def prepare(root: Path) -> Path:
         if all((target / name).is_file() for name in INDEX_FILES):
             print(f"Index already prepared at {target}; nothing to do.")
             return target
+        require_gpu()
         # Publish the whole directory only after all three files are ready.
         with TemporaryDirectory(prefix=".build-", dir=target.parent) as workspace:
             staging = Path(workspace) / "index"
