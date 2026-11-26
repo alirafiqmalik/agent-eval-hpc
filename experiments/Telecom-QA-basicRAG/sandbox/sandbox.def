@@ -3,9 +3,8 @@ From: python:3.12.13-slim-bookworm
 
 %post
     set -eu
-    apt-get update
-    apt-get install -y --no-install-recommends tmux
-    rm -rf /var/lib/apt/lists/*
+    # Unity builds with fakeroot and no subordinate IDs, so apt cannot drop privileges.
+    # Harbor's bootstrap skips tmux when apt is absent; these agents do not use it.
     python3 -m venv /opt/harbor-server
     /opt/harbor-server/bin/pip install --no-cache-dir \
         uvicorn==0.54.0 fastapi==0.142.2 asciinema==2.4.0
