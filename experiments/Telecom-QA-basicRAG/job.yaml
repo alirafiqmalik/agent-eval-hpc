@@ -1,6 +1,6 @@
 job_name: telecom-qa-basicrag
 n_attempts: 1
-n_concurrent_trials: 48
+n_concurrent_trials: 96
 environment:
   type: singularity
 agents:

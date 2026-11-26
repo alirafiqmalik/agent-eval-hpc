@@ -2,6 +2,7 @@
 agent:
   model: Qwen/Qwen3-14B
 job:
+  n_concurrent_trials: 80
   agents:
     - import_path: telco_rag.agent:ClosedBookAgent
       model_name: Qwen/Qwen3-14B
@@ -10,6 +11,7 @@ job:
     - import_path: telco_rag.agent:TelcoRagAgent
       model_name: Qwen/Qwen3-14B
 runner:
+  walltime_seconds: 14400
   hardware:
     id: unity-l40s-x2-telecom-qa-v1
     gpu_count: 2
@@ -20,4 +22,4 @@ runner:
       vllm serve {model} --revision 40c069824f4251a91eefaf281ebe4c544efd3e18
       --port {port} --max-model-len {context_length} --dtype bfloat16
       --tensor-parallel-size 2 --gpu-memory-utilization 0.85 --max-num-seqs 64
-      --enable-prefix-caching --reasoning-parser qwen3 --generation-config vllm
+      --enable-prefix-caching --enable-prompt-tokens-details --reasoning-parser qwen3 --generation-config vllm

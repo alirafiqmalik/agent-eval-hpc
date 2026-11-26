@@ -1,4 +1,5 @@
-# Qwen3-4B on one L40S (46068 MiB measured by the controller). Variants change the model,
+# Qwen3-4B on one L40S (46068 MiB measured by the controller). L40S nodes have 32 CPUs for
+# 4 GPUs; the oracle run used ~3 CPU-s and ~0.7 GB RSS per trial, so 16 CPUs carry ~96 trials. Variants change the model,
 # GPU count and vLLM flags. vLLM keeps 85% of GPU memory; the Harbor process holds the
 # embedder and the 1.1 GB index on GPU 0 in the rest.
 hardware:
@@ -7,7 +8,7 @@ hardware:
   gpu_name: NVIDIA L40S
   gpu_memory_mb: 46068
   allocated_cpus: 16
-  allocated_memory_mb: 98304
+  allocated_memory_mb: 131072
 walltime_seconds: 7200
 prepare_command: "{python} -m telco_rag.prepare"
 model_server:
@@ -17,4 +18,5 @@ model_server:
     vllm serve {model} --revision 1cfa9a7208912126459214e8b04321603b3df60c
     --port {port} --max-model-len {context_length} --dtype bfloat16
     --gpu-memory-utilization 0.85 --max-num-seqs 64 --enable-prefix-caching
+    --enable-prompt-tokens-details
     --reasoning-parser qwen3 --generation-config vllm
