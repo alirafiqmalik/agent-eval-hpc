@@ -36,6 +36,9 @@ else
 fi
 if [[ -n "${EVAL_RUNTIME_ROOT:-}" ]]; then
     export HF_HOME="${EVAL_RUNTIME_ROOT}/hf"
+    # The runtime's FlashInfer cannot JIT-compile its sampling kernels (CUDA compiler and
+    # header mismatch), which stops vLLM at engine start. Every model server needs this.
+    export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
     mkdir -p "${HF_HOME}"
     cuda_root="${EVAL_RUNTIME_ROOT}/.venv/lib/python3.12/site-packages/nvidia/cu13"
     if [[ -x "${cuda_root}/bin/nvcc" ]]; then
