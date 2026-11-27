@@ -94,10 +94,21 @@ def parse_score(text: str) -> float | None:
 class PairwiseJudgeAgent(BaseAgent):
     capabilities = AgentCapabilities(atif=True)
 
-    def __init__(self, *args, reasoning_effort="low", concurrency=8, max_tokens=2048, **kwargs):
+    def __init__(
+        self,
+        *args,
+        enable_thinking=None,
+        reasoning_effort="low",
+        seed_salt="",
+        concurrency=8,
+        max_tokens=2048,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         if concurrency < 1:
             raise ValueError("Judge concurrency must be positive")
+        self.enable_thinking = enable_thinking
+        self.seed_salt = seed_salt
         self.reasoning_effort = reasoning_effort
         self.concurrency = concurrency
         self.max_tokens = max_tokens
@@ -128,8 +139,9 @@ class PairwiseJudgeAgent(BaseAgent):
                     kind,
                     prompt,
                     self.max_tokens,
-                    enable_thinking=None,
+                    enable_thinking=self.enable_thinking,
                     reasoning_effort=self.reasoning_effort,
+                    seed_salt=self.seed_salt,
                 )
                 calls.append(call)
                 return call.text

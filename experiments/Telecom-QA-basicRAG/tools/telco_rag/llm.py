@@ -59,8 +59,12 @@ class ChatClient:
         *,
         enable_thinking: bool | None = False,
         reasoning_effort: str | None = None,
+        seed_salt: str = "",
     ) -> Call:
-        seed = int.from_bytes(hashlib.sha256(f"{task_id}\0{kind}".encode()).digest()[:4], "big")
+        seed_input = f"{task_id}\0{kind}"
+        if seed_salt:
+            seed_input += f"\0{seed_salt}"
+        seed = int.from_bytes(hashlib.sha256(seed_input.encode()).digest()[:4], "big")
         sampling = {
             "temperature": 0.7,
             "top_p": 0.8,

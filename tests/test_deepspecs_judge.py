@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -61,7 +62,14 @@ def judge_endpoint(monkeypatch):
             thread.join()
 
 
-@pytest.mark.parametrize("settings", [{}, {"reasoning_effort": None}])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"reasoning_effort": None},
+        {"reasoning_effort": None, "enable_thinking": False, "seed_salt": "repeat"},
+    ],
+)
 def test_harbor_judge(tmp_path, monkeypatch, judge_endpoint, settings):
     monkeypatch.syspath_prepend(str(TOOLS))
     from telco_rag.judge import PairwiseJudgeAgent, parse_score, parse_verdict
@@ -86,9 +94,23 @@ def test_harbor_judge(tmp_path, monkeypatch, judge_endpoint, settings):
     assert parse_score('{"score": 6}') is None
     assert parse_score("0") == 0
     assert len(judge_endpoint) == 4
+    kinds = (
+        "judge:pair:c01:c02:ab",
+        "judge:pair:c01:c02:ba",
+        "judge:pointwise:c01",
+        "judge:pointwise:c02",
+    )
+    salt = "\0repeat" if settings.get("seed_salt") else ""
+    assert {request["seed"] for request in judge_endpoint} == {
+        int.from_bytes(hashlib.sha256(f"deepspecs-000\0{kind}{salt}".encode()).digest()[:4], "big")
+        for kind in kinds
+    }
     for request in judge_endpoint:
         assert request["model"] == "judge-model"
-        assert "chat_template_kwargs" not in request
+        if "enable_thinking" in settings:
+            assert request["chat_template_kwargs"] == {"enable_thinking": False}
+        else:
+            assert "chat_template_kwargs" not in request
         if settings:
             assert "reasoning_effort" not in request
         else:
