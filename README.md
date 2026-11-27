@@ -88,6 +88,7 @@ agentic-eval --help
 | --- | ---: | --- |
 | [HumanEval starter](experiments/unityhpc-starter-experiment) | **164** Python tasks | Qwen Coder with Qwen3.5-9B; hidden-test grading, a two-task smoke job, and per-trial trajectories. |
 | [Verus SpecGym](experiments/verus_specgym_reproduce) | **581** specification tasks | SWE-agent with local inference; syntax checks, precondition/postcondition soundness and completeness, verifier controls, and campaign analysis. |
+| [Telecom-QA-basicRAG](experiments/Telecom-QA-basicRAG) | **10,573** telecom questions (generated locally) | Qwen3 4B-32B under closed-book, basic RAG and an offline Telco-RAG port over the 3GPP Rel-18 corpus; TeleQnA option grading and a gpt-oss-120b pairwise judge for DeepSpecs-QA. |
 
 Task counts come from the committed [HumanEval task folders](experiments/unityhpc-starter-experiment/tasks/humaneval) and [Verus manifest](experiments/verus_specgym_reproduce/tasks/manifest.json). Verus model suites, upstream revisions, execution limits, and reproduction deviations are recorded in [`reproduction.yaml`](experiments/verus_specgym_reproduce/reproduction.yaml).
 

@@ -38,6 +38,7 @@ src/runners/unityhpc/       Unity client, task.sh, and the cluster connection.
 Shared Unity profiles (partitions, GPU type, retries) stay in `src/runners/unityhpc/connections/<profile>.yaml`.
 Per-user settings (controller URL, runtime and model paths, SSH lease) go in the gitignored `connections/local.yaml`, copied from `local.example.yaml`. Never add them to a tracked profile.
 `output/` is gitignored. Local tool caches live in `.cache/`, which is also gitignored.
+`experiments/private/` holds local-only data, such as benchmark text that must not be published; it is gitignored, and only its `tasks/`, `resources/` and `judge/` folders ship to Unity.
 `AGENT.md` is this guide. `AGENTS.md` and `CLAUDE.md` are symlinks to it.
 
 ## Requirements
