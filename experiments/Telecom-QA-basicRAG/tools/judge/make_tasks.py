@@ -35,6 +35,7 @@ kind = "judge"
 
 def collect(run_dirs):
     answers = defaultdict(dict)
+    duplicates = Counter()
     models = set()
     for run in run_dirs:
         for path, files in iter_run_trials(run):
@@ -55,10 +56,14 @@ def collect(run_dirs):
             if not isinstance(text, str) or not text.strip():
                 continue
             item = details["id"]
-            old = answers[item].setdefault(system, text)
-            if old != text:
-                raise ValueError(f"Different answers for {item} and {system} (at {path})")
-    return answers, {f"{model}|{condition}" for model in models for condition in CONDITIONS}
+            if system in answers[item]:
+                # Reruns repeat a whole task; the first answer in run order wins, as in
+                # `agentic-eval report --dedupe`.
+                duplicates[system] += 1
+                continue
+            answers[item][system] = text
+    systems = {f"{model}|{condition}" for model in models for condition in CONDITIONS}
+    return answers, systems, dict(duplicates)
 
 
 def comparisons(systems, anchor):
@@ -129,7 +134,7 @@ def write_task(directory, row, answers, scheduled, anchor):
 def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", round_name):
         raise ValueError("Round must be a single directory name")
-    answers, systems = collect(run_dirs)
+    answers, systems, duplicates = collect(run_dirs)
     if not answers:
         raise ValueError("No nonempty DeepSpecs candidate answers in the collected logs")
     systems.add(anchor)
@@ -170,6 +175,7 @@ def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR):
             missing_candidates=sum(missing.values()),
             missing_by_system=dict(missing),
             missing_by_item=missing_items,
+            duplicate_answers_ignored=duplicates,
         )
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         stage.rename(destination)

@@ -186,3 +186,40 @@ def test_make_tasks_matches_archive_only_run(tmp_path):
         p.relative_to(unpacked): p.read_bytes() for p in unpacked.rglob("*") if p.is_file()
     } == {p.relative_to(archived): p.read_bytes() for p in archived.rglob("*") if p.is_file()}
     assert not (run / "logs").exists()
+
+
+def test_make_tasks_keeps_the_first_answer_from_reruns(tmp_path):
+    private = tmp_path / "private"
+    run, first_round = make_synthetic_round(tmp_path, private)
+    rerun = tmp_path / "rerun"
+    trial = rerun / "logs" / "job" / "repeat"
+    dump(
+        trial / "result.json",
+        {
+            "config": {"agent": {"model_name": MODEL}},
+            "agent_info": {"name": "closed-book"},
+            "task_name": ITEMS[0],
+            "trial_name": trial.name,
+        },
+    )
+    dump(trial / "agent/answer.json", {"text": "A different rerun answer."})
+    dump(trial / "verifier/details.json", {"id": ITEMS[0], "benchmark": "deepspecs"})
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "judge/make_tasks.py"),
+            str(run),
+            str(rerun),
+            "--round",
+            "merged",
+            "--private-dir",
+            str(private),
+        ],
+        check=True,
+    )
+    merged = private / "judge/merged"
+    manifest = json.loads((merged / "manifest.json").read_text())
+    assert manifest["duplicate_answers_ignored"] == {f"{MODEL}|closed-book": 1}
+    assert (merged / ITEMS[0] / "instruction.md").read_text() == (
+        first_round / ITEMS[0] / "instruction.md"
+    ).read_text()
