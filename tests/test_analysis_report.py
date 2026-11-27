@@ -9,6 +9,7 @@ import pytest
 from agentic_eval.analysis.rows import PairOutcome
 from agentic_eval.analysis.stats import (
     coverage,
+    holm,
     mcnemar_exact,
     paired_bootstrap_ci,
     wilson,
@@ -172,6 +173,18 @@ def test_paired_statistics():
     assert mcnemar_exact(0, 0) == 1
     assert mcnemar_exact(5, 0) == 0.0625
     assert mcnemar_exact(8, 2) == 0.109375
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([0.05, 0.01, 0.04, 0.3], [0.12, 0.04, 0.12, 0.30]),
+        ([0.9, 0.4, 0.4], [1.0, 1.0, 1.0]),
+        ([], []),
+    ],
+)
+def test_holm_preserves_order_and_cumulative_maximum(values, expected):
+    assert holm(values) == pytest.approx(expected)
 
 
 def test_wilson_and_coverage():

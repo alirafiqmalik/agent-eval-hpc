@@ -61,6 +61,19 @@ def mcnemar_exact(wins: int, losses: int) -> float:
     return min(1.0, sum(math.comb(n, k) for k in range(min(wins, losses) + 1)) / (1 << (n - 1)))
 
 
+def holm(p_values: Sequence[float]) -> list[float]:
+    """Return Holm-adjusted p-values in the original input order."""
+    if any(not 0 <= p <= 1 for p in p_values):
+        raise ValueError("Holm requires p-values in [0, 1]")
+    ordered = sorted(enumerate(p_values), key=lambda entry: entry[1])
+    adjusted = [0.0] * len(ordered)
+    largest = 0.0
+    for remaining, (index, p) in zip(range(len(ordered), 0, -1), ordered, strict=True):
+        largest = min(1.0, max(largest, remaining * p))
+        adjusted[index] = largest
+    return adjusted
+
+
 def win_summary(pairs: Sequence[PairOutcome]) -> dict:
     points = [{"a": 1.0, "b": 0.0, "tie": 0.5}[pair.outcome] for pair in pairs]
     n = len(points)
