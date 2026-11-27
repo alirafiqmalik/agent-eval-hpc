@@ -13,7 +13,7 @@ from agentic_eval.jobs import (
     add_selection_args,
     validate_experiment,
 )
-from agentic_eval.launch import run_job, unpack_run
+from agentic_eval.launch import run_job, unpack_run, write_evaluation_manifest
 from agentic_eval.unity import request_for, submission_for, validate_runner
 from runners.discovery import load_runner
 
@@ -50,6 +50,9 @@ def parser() -> argparse.ArgumentParser:
         command = actions.add_parser(name)
         _add_runner_args(command, job=False)
         if name == "fetch":
+            command.add_argument(
+                "--no-unpack", action="store_true", help="keep the fetched archive"
+            )
             command.add_argument("--output", type=Path, required=True)
             command.add_argument("--job", type=Path)
             command.add_argument("--walltime-seconds", type=int)
@@ -103,12 +106,18 @@ def main(argv: list[str] | None = None) -> int:
             else _runner(root, args)
         )
         if args.command == "fetch":
-            if submission and submission.receipt.is_file():
-                campaign = runner.status(args.run_id)
-                if not runner.attest(submission.request, campaign)["matched"]:
-                    raise ValueError("submission does not match the controller campaign")
-            print(runner.fetch(args.run_id, args.output))
-            unpack_run(args.output)
+            recorded = submission and submission.receipt.is_file()
+            campaign = runner.status(args.run_id) if recorded or args.no_unpack else {}
+            if recorded and not runner.attest(submission.request, campaign)["matched"]:
+                raise ValueError("submission does not match the controller campaign")
+            receipts = runner.fetch(args.run_id, args.output)
+            print(receipts)
+            if args.no_unpack:
+                if not any(r.get("path", "").endswith("harbor-jobs.tar.gz") for r in receipts):
+                    raise ValueError("campaign has no Harbor results archive")
+                write_evaluation_manifest(args.output, args.run_id, args.job, campaign, receipts)
+            else:
+                unpack_run(args.output)
             return 0
         assert submission is not None
         submission.record()

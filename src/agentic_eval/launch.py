@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -231,9 +232,57 @@ def main(argv: list[str] | None = None) -> int:
 
 def unpack_run(destination: Path) -> None:
     """Extract a fetched Harbor archive into the run directory."""
-    for archive in destination.rglob("harbor-jobs.tar.gz"):
+    for archive in sorted(destination.rglob("harbor-jobs.tar.gz")):
         with tarfile.open(archive) as bundle:
             bundle.extractall(destination, filter="data")
+
+
+def write_evaluation_manifest(
+    output: Path,
+    run_id: str,
+    job: Path | None,
+    campaign: dict,
+    receipts: list[dict],
+    *,
+    summary: dict | None = None,
+) -> tuple[Path, dict]:
+    hardware_paths = list(output.glob("*/.controller/hardware-*.json"))
+    hardware_verified = bool(hardware_paths) and all(
+        json.loads(path.read_text()).get("verified") is True for path in hardware_paths
+    )
+    tasks = campaign.get("tasks", [])
+    complete = None
+    if summary is not None:
+        complete = (
+            campaign.get("state") == "completed"
+            and bool(tasks)
+            and all(task.get("state") == "completed" for task in tasks)
+            and hardware_verified
+            and summary.get("complete") is True
+            and isinstance(summary.get("expected_total"), int)
+            and summary["expected_total"] > 0
+            and summary.get("expected_total") == summary.get("total")
+        )
+    manifest = {
+        "run_id": run_id,
+        "job": str(job.resolve()) if job is not None else None,
+        "campaign_state": campaign.get("state"),
+        "source_sha256": campaign.get("spec", {}).get("bundle_manifest", {}).get("sha256"),
+        "request_sha256": campaign.get("request_hash"),
+        "slurm_job_ids": [task.get("job_id") for task in tasks],
+        "hardware_verified": hardware_verified,
+        "artifacts": receipts,
+        "unpacked": summary is not None,
+        "summary": {
+            key: (summary or {}).get(key) for key in ("passed", "total", "expected_total", "errors")
+        },
+        "complete": complete,
+        "collected_at": datetime.now(UTC).isoformat(),
+    }
+    path = output / "results/evaluation-manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+    return path, manifest
 
 
 if __name__ == "__main__":

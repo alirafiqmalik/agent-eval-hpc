@@ -10,9 +10,11 @@ WALLTIME_SECONDS ?=
 RUNNER_CONFIG ?=
 VARIANT ?=
 SHARD ?=
+NO_UNPACK ?=
 TASK_LIST ?=
 
 SELECTION_ARGS = $(if $(VARIANT),--variant "$(VARIANT)") $(if $(SHARD),--shard "$(SHARD)") $(if $(TASK_LIST),--task-list "$(TASK_LIST)")
+UNPACK_ARG = $(if $(filter 1,$(NO_UNPACK)),--no-unpack)
 RUNNER_ARG = $(if $(RUNNER_CONFIG),--runner-config "$(RUNNER_CONFIG)")
 
 EVAL = $(UV) run --locked agentic-eval
@@ -34,6 +36,7 @@ help:
 	  '' \
 	  'Set EXPERIMENT to another job.yaml. Set a new RUN_ID for each submission.' \
 	  'Set RUNNER_CONFIG to select a Unity connection.' \
+	  'Set NO_UNPACK=1 with fetch or collect to keep the fetched archive.' \
 	  'Unity setup: copy src/runners/unityhpc/connections/local.example.yaml to local.yaml and set your values.'
 
 setup:
@@ -60,10 +63,10 @@ status: require-run
 	$(EVAL) status --run-id "$(RUN_ID)" $(RUNNER_ARG)
 
 fetch: require-run
-	$(EVAL) fetch --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS) --output "$(EXPERIMENT_DIR)/output/$(RUN_ID)"
+	$(EVAL) fetch $(UNPACK_ARG) --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS) --output "$(EXPERIMENT_DIR)/output/$(RUN_ID)"
 
 evaluate: require-run
 	./scripts/run_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS) $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
 
 collect: require-run
-	./scripts/collect_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS)
+	./scripts/collect_unity_eval.sh "$(EXPERIMENT)" $(UNPACK_ARG) --run-id "$(RUN_ID)" $(RUNNER_ARG) $(SELECTION_ARGS)

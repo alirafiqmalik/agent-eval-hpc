@@ -6,13 +6,12 @@ import argparse
 import json
 import sys
 import time
-from datetime import UTC, datetime
 from http.client import RemoteDisconnected
 from pathlib import Path
 from urllib.error import URLError
 
 from agentic_eval.jobs import add_selection_args, validate_experiment
-from agentic_eval.launch import post_run, unpack_run
+from agentic_eval.launch import post_run, unpack_run, write_evaluation_manifest
 from agentic_eval.unity import submission_for
 from runners.discovery import load_runner
 from runners.interface import ExecutionNotFoundError
@@ -77,8 +76,10 @@ def submit_with_retries(runner, request) -> None:
             time.sleep(30)
 
 
-def collect(runner, job: Path, run_id: str, output: Path, campaign: dict) -> dict:
-    """Fetch verified controller artifacts and require every Harbor trial to be scored."""
+def collect(
+    runner, job: Path, run_id: str, output: Path, campaign: dict, *, no_unpack: bool = False
+) -> dict:
+    """Fetch verified artifacts and check scores when unpacking."""
     output.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, 6):
         try:
@@ -91,46 +92,17 @@ def collect(runner, job: Path, run_id: str, output: Path, campaign: dict) -> dic
             time.sleep(30)
     if not any(receipt.get("path", "").endswith("harbor-jobs.tar.gz") for receipt in receipts):
         raise IncompleteEvaluationError("campaign has no Harbor results archive")
-    unpack_run(output)
-    post_run(job.resolve().parent, output)
-
-    summary_path = output / "results/summary.json"
-    summary = json.loads(summary_path.read_text())
-    hardware_paths = list(output.glob("*/.controller/hardware-*.json"))
-    hardware_verified = bool(hardware_paths) and all(
-        json.loads(path.read_text()).get("verified") is True for path in hardware_paths
+    summary = None
+    if not no_unpack:
+        unpack_run(output)
+        post_run(job.resolve().parent, output)
+        summary = json.loads((output / "results/summary.json").read_text())
+    manifest_path, manifest = write_evaluation_manifest(
+        output, run_id, job, campaign, receipts, summary=summary
     )
-    tasks_completed = bool(campaign.get("tasks")) and all(
-        task.get("state") == "completed" for task in campaign["tasks"]
-    )
-    complete = (
-        campaign.get("state") == "completed"
-        and tasks_completed
-        and hardware_verified
-        and summary.get("complete") is True
-        and isinstance(summary.get("expected_total"), int)
-        and summary["expected_total"] > 0
-        and summary.get("expected_total") == summary.get("total")
-    )
-    manifest = {
-        "run_id": run_id,
-        "job": str(job.resolve()),
-        "campaign_state": campaign.get("state"),
-        "source_sha256": campaign.get("spec", {}).get("bundle_manifest", {}).get("sha256"),
-        "request_sha256": campaign.get("request_hash"),
-        "slurm_job_ids": [task.get("job_id") for task in campaign.get("tasks", [])],
-        "hardware_verified": hardware_verified,
-        "artifacts": receipts,
-        "summary": {
-            key: summary.get(key) for key in ("passed", "total", "expected_total", "errors")
-        },
-        "complete": complete,
-        "collected_at": datetime.now(UTC).isoformat(),
-    }
-    manifest_path = output / "results/evaluation-manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    complete = manifest["complete"]
     print(json.dumps({"manifest": str(manifest_path), **manifest["summary"], "complete": complete}))
-    if not complete:
+    if complete is False:
         raise IncompleteEvaluationError(f"incomplete evaluation; inspect {manifest_path}")
     return manifest
 
@@ -163,6 +135,8 @@ def parser() -> argparse.ArgumentParser:
         action.add_argument("--runner-config", type=Path)
         add_selection_args(action)
         action.add_argument("--output", type=Path)
+        if name == "collect":
+            action.add_argument("--no-unpack", action="store_true", help="keep the fetched archive")
         action.add_argument("--poll-seconds", type=int, default=30)
         action.add_argument("--walltime-seconds", type=int)
     return command
@@ -195,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     campaign = wait_for_terminal(runner, args.run_id, args.poll_seconds)
     if submission.receipt.is_file() and not runner.attest(submission.request, campaign)["matched"]:
         raise ValueError("submission does not match the controller campaign")
-    collect(runner, job, args.run_id, output, campaign)
+    collect(runner, job, args.run_id, output, campaign, no_unpack=getattr(args, "no_unpack", False))
     return 0
 
 
