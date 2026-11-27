@@ -2,9 +2,11 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 from collections import defaultdict
+from colorsys import hsv_to_rgb
 from pathlib import Path
 from statistics import mean
 
@@ -27,9 +29,22 @@ def read_rows(directory, name):
 
 def system_id(model, condition):
     match = re.fullmatch(r"Qwen/Qwen3-(4|8|14|32)B", model)
-    if not match or condition not in COLORS:
+    if not match or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", condition):
         raise ValueError(f"Unexpected Telecom QA system: {model}, {condition}")
     return int(match[1]), condition
+
+
+def conditions(systems):
+    return (*COLORS, *sorted({condition for _, condition in systems} - COLORS.keys()))
+
+
+def series_style(condition):
+    if condition in COLORS:
+        return COLORS[condition], STYLES[condition]
+    digest = hashlib.sha256(condition.encode()).digest()
+    hue = int.from_bytes(digest[:2], "big") / 65536
+    markers = "^vP*Xh<>"
+    return hsv_to_rgb(hue, 0.8, 0.65), markers[digest[2] % len(markers)] + "-."
 
 
 def report_system(row):
@@ -79,24 +94,30 @@ def read_report(directory):
     return overall, dict(sorted(by_category.items())), resources
 
 
-def read_judge(directory):
+def read_judge(*directories):
     matchups = defaultdict(list)
-    for row in read_rows(directory, "pairs"):
-        a, b = (system_id(*row[field].split("|")) for field in ("system_a", "system_b"))
-        points = {"a": 1.0, "b": 0.0, "tie": 0.5}[row["winner"]]
-        matchups[a, b].append(points)
-        matchups[b, a].append(1 - points)
     scores = defaultdict(list)
-    for row in read_rows(directory, "pointwise"):
-        scores[system_id(*row["system"].split("|"))].append(float(row["score"]))
+    systems = set(SYSTEMS)
+    for directory in directories:
+        for row in read_rows(directory, "pairs"):
+            a, b = (system_id(*row[field].split("|")) for field in ("system_a", "system_b"))
+            points = {"a": 1.0, "b": 0.0, "tie": 0.5}[row["winner"]]
+            matchups[a, b].append(points)
+            matchups[b, a].append(1 - points)
+            systems.update((a, b))
+        for row in read_rows(directory, "pointwise"):
+            system = system_id(*row["system"].split("|"))
+            scores[system].append(float(row["score"]))
+            systems.add(system)
 
     def estimate(values):
         return (mean(values), *bootstrap_mean(values)) if values else (None, None, None)
 
     return (
-        {system: estimate(matchups[system, (system[0], "closed-book")]) for system in SYSTEMS},
-        {system: estimate(matchups[system, ANCHOR]) for system in SYSTEMS},
-        {system: estimate(scores[system]) for system in SYSTEMS},
+        {system: estimate(matchups[system, (system[0], "closed-book")]) for system in systems},
+        {system: estimate(matchups[system, (system[0], "basic-rag")]) for system in systems},
+        {system: estimate(matchups[system, ANCHOR]) for system in systems},
+        {system: estimate(scores[system]) for system in systems},
     )
 
 
@@ -110,11 +131,11 @@ def size_axis(ax):
 
 def size_series(ax, condition, values):
     estimates = [values.get((size, condition), (None, None, None)) for size in SIZES]
-    color = COLORS[condition]
+    color, style = series_style(condition)
     ax.plot(
         SIZES,
         [value for value, _, _ in estimates],
-        STYLES[condition],
+        style,
         color=color,
         label=condition,
         markerfacecolor="none" if condition == "telco-rag" else color,
@@ -139,8 +160,9 @@ def plot_accuracy(out, overall, categories):
     fig, axes = plt.subplots(
         (len(panels) + 2) // 3, 3, figsize=(11, 6), sharey=True, layout="constrained"
     )
+    names = conditions(system for values in panels.values() for system in values)
     for ax, (title, values) in zip(axes.flat, panels.items(), strict=False):
-        for condition in COLORS:
+        for condition in names:
             size_series(ax, condition, values)
         size_axis(ax)
         ax.set(title=title, ylim=(-0.02, 1.02))
@@ -157,26 +179,32 @@ def plot_judge(out, judge):
     import matplotlib.pyplot as plt
     from matplotlib.ticker import PercentFormatter
 
-    fig, axes = plt.subplots(1, 3, figsize=(12, 4), layout="constrained")
+    fig, axes = plt.subplots(1, 4, figsize=(15, 4), layout="constrained")
+    names = conditions(system for values in judge for system in values)
     for ax, values, title in zip(
         axes,
         judge,
-        ("Win rate vs own closed-book", "Win rate vs 32B closed-book", "Mean pointwise score"),
+        (
+            "Win rate vs own closed-book",
+            "Win rate vs own basic RAG",
+            "Win rate vs 32B closed-book",
+            "Mean pointwise score",
+        ),
         strict=True,
     ):
-        for condition in COLORS:
+        for condition in names:
             size_series(ax, condition, values)
         size_axis(ax)
         ax.set_title(title)
         if all(value is None for value, _, _ in values.values()):
             ax.text(0.5, 0.42, "No judge data", ha="center", transform=ax.transAxes)
-    for ax in axes[:2]:
+    for ax in axes[:-1]:
         ax.set_ylim(-0.02, 1.02)
         ax.yaxis.set_major_formatter(PercentFormatter(1))
         ax.axhline(0.5, color="#9CA3AF", linestyle="--", linewidth=1, zorder=0)
-    axes[2].set_ylim(-0.1, 5.1)
+    axes[-1].set_ylim(-0.1, 5.1)
     fig.suptitle("DeepSpecs-QA judge results with 95% bootstrap intervals")
-    fig.legend(*axes[2].get_legend_handles_labels(), loc="outside lower center", ncol=3)
+    fig.legend(*axes[-1].get_legend_handles_labels(), loc="outside lower center", ncol=4)
     fig.savefig(out / "deepspecs_judge.png", dpi=160)
     plt.close(fig)
 
@@ -185,6 +213,7 @@ def plot_resources(out, resources):
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(2, 2, figsize=(9, 6), layout="constrained")
+    names = conditions(resources)
     for ax, field, title in zip(
         axes.flat,
         RESOURCES,
@@ -197,7 +226,7 @@ def plot_resources(out, resources):
         strict=True,
     ):
         values = {system: (row.get(field), None, None) for system, row in resources.items()}
-        for condition in COLORS:
+        for condition in names:
             size_series(ax, condition, values)
         size_axis(ax)
         ax.set(title=title, ylim=(0, None))
@@ -208,7 +237,9 @@ def plot_resources(out, resources):
 
 
 def write_summary(out, overall, categories, resources, judge):
-    own, anchor, points = judge
+    own, basic, anchor, points = judge
+    observed = set(overall) | set(resources) | set().union(*categories.values(), *judge)
+    systems = set(SYSTEMS) | observed
     columns = [
         "model",
         "condition",
@@ -218,6 +249,7 @@ def write_summary(out, overall, categories, resources, judge):
         *[f"teleqna_accuracy_{category}" for category in categories],
         "teleqna_gain_pp",
         "deepspecs_win_vs_closed_book",
+        "deepspecs_win_vs_basic_rag",
         "deepspecs_win_vs_anchor",
         "deepspecs_mean_pointwise",
         *RESOURCES[:3],
@@ -229,6 +261,7 @@ def write_summary(out, overall, categories, resources, judge):
         *categories,
         "RAG gain (pp)",
         "DeepSpecs vs own closed-book",
+        "DeepSpecs vs own basic RAG",
         "DeepSpecs vs 32B closed-book",
         "Pointwise (0–5)",
         "Mean input tokens",
@@ -254,7 +287,10 @@ def write_summary(out, overall, categories, resources, judge):
     with (out / "summary.csv").open("w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(columns)
-        for size, condition in SYSTEMS:
+        names = conditions(systems)
+        for size, condition in sorted(
+            systems, key=lambda system: (system[0], names.index(system[1]))
+        ):
             system = size, condition
             missing = (None, None, None)
             value, low, high = overall.get(system, missing)
@@ -265,8 +301,8 @@ def write_summary(out, overall, categories, resources, judge):
                 else None
             )
             category_values = [values.get(system, missing)[0] for values in categories.values()]
-            win_own, win_anchor, pointwise = (
-                metric.get(system, missing)[0] for metric in (own, anchor, points)
+            win_own, win_basic, win_anchor, pointwise = (
+                metric.get(system, missing)[0] for metric in (own, basic, anchor, points)
             )
             usage = [resources.get(system, {}).get(field) for field in RESOURCES[:3]]
             model = f"Qwen/Qwen3-{size}B"
@@ -280,6 +316,7 @@ def write_summary(out, overall, categories, resources, judge):
                     *category_values,
                     gain,
                     win_own,
+                    win_basic,
                     win_anchor,
                     pointwise,
                     *usage,
@@ -295,6 +332,7 @@ def write_summary(out, overall, categories, resources, judge):
                 *map(percent, category_values),
                 decimal(gain),
                 percent(win_own),
+                percent(win_basic),
                 percent(win_anchor),
                 decimal(pointwise),
                 *map(decimal, usage),
@@ -306,11 +344,11 @@ def write_summary(out, overall, categories, resources, judge):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--judge", type=Path)
+    parser.add_argument("--judge", nargs="+", action="extend", default=[], type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     overall, categories, resources = read_report(args.report)
-    judge = read_judge(args.judge) if args.judge else ({}, {}, {})
+    judge = read_judge(*args.judge)
     args.out.mkdir(parents=True, exist_ok=True)
     plot_accuracy(args.out, overall, categories)
     if args.judge:

@@ -225,3 +225,51 @@ def test_make_tasks_keeps_the_first_answer_from_reruns(tmp_path):
     assert (merged / ITEMS[0] / "instruction.md").read_text() == (
         first_round / ITEMS[0] / "instruction.md"
     ).read_text()
+
+
+def test_incremental_judge_round_scores_only_new_conditions(tmp_path):
+    private = tmp_path / "private"
+    run, _ = make_synthetic_round(tmp_path, private)
+    new_run = tmp_path / "new"
+    for model, condition in ((MODEL, "deepspecs"), (ANCHOR, "other-rag")):
+        trial = new_run / "logs/job" / condition
+        dump(
+            trial / "result.json",
+            {"config": {"agent": {"model_name": model}}, "agent_info": {"name": condition}},
+        )
+        dump(trial / "agent/answer.json", {"text": "The new answer."})
+        dump(trial / "verifier/details.json", {"id": ITEMS[0], "benchmark": "deepspecs"})
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "judge/make_tasks.py"),
+            str(run),
+            str(new_run),
+            "--round",
+            "incremental",
+            "--private-dir",
+            str(private),
+            "--new-condition",
+            "deepspecs",
+            "--new-condition",
+            "other-rag",
+        ],
+        check=True,
+    )
+    round_path = private / "judge/incremental"
+    assert [path.name for path in round_path.iterdir() if path.is_dir()] == [ITEMS[0]]
+    expected = json.loads((round_path / ITEMS[0] / "tests/expected.json").read_text())
+    labels = expected["systems"]
+    new = f"{MODEL}|deepspecs"
+    second = f"{ANCHOR}|other-rag"
+    anchor = f"{ANCHOR}|closed-book"
+    assert {labels[label] for label in expected["pointwise"]} == {new, second}
+    assert {frozenset(labels[label] for label in pair) for pair in expected["comparisons"]} == {
+        frozenset((new, f"{MODEL}|closed-book")),
+        frozenset((new, f"{MODEL}|basic-rag")),
+        frozenset((new, anchor)),
+        frozenset((second, anchor)),
+    }
+    assert f"{MODEL}|telco-rag" not in labels.values()
+    oracle(round_path / ITEMS[0], tmp_path / "incremental-oracle")

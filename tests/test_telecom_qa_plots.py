@@ -18,7 +18,7 @@ def write_csv(directory, name, columns, rows):
         writer.writerows(rows)
 
 
-@pytest.mark.parametrize("with_judge", [True, False])
+@pytest.mark.parametrize("with_judge", [0, 1, 2])
 def test_telecom_plots(tmp_path, with_judge):
     pytest.importorskip("matplotlib")
     report, judge, out = (tmp_path / name for name in ("report", "judge", "out"))
@@ -63,13 +63,25 @@ def test_telecom_plots(tmp_path, with_judge):
         write_csv(judge, "pointwise", "item system score", [(1, rag_id, 2), (2, rag_id, 5)])
         command.extend(("--judge", str(judge)))
         expected.add("deepspecs_judge.png")
+    if with_judge == 2:
+        incremental = tmp_path / "incremental"
+        incremental.mkdir()
+        new = f"{MODEL}|deepspecs"
+        write_csv(
+            incremental,
+            "pairs",
+            "item system_a system_b winner position_consistent",
+            [(1, new, book_id, "a", True), (1, rag_id, new, "tie", True)],
+        )
+        write_csv(incremental, "pointwise", "item system score", [(1, new, 4)])
+        command.append(str(incremental))
     subprocess.run(command, check=True)
     assert {path.name for path in out.iterdir()} == expected
     for path in out.glob("*.png"):
         assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     with (out / "summary.csv").open(encoding="utf-8", newline="") as file:
         summary = {(row["model"], row["condition"]): row for row in csv.DictReader(file)}
-    assert len(summary) == 12
+    assert len(summary) == (13 if with_judge == 2 else 12)
     row = summary[MODEL, "basic-rag"]
     assert float(row["teleqna_accuracy"]) == 0.7
     assert float(row["teleqna_ci_low"]) == pytest.approx(0.397, abs=0.001)
@@ -82,7 +94,13 @@ def test_telecom_plots(tmp_path, with_judge):
     assert row["deepspecs_win_vs_closed_book"] == ("0.75" if with_judge else "")
     assert row["deepspecs_win_vs_anchor"] == ("0.25" if with_judge else "")
     assert row["deepspecs_mean_pointwise"] == ("3.5" if with_judge else "")
+    if with_judge == 2:
+        row = summary[MODEL, "deepspecs"]
+        assert row["deepspecs_win_vs_closed_book"] == "1.0"
+        assert row["deepspecs_win_vs_basic_rag"] == "0.5"
+        assert row["deepspecs_mean_pointwise"] == "4.0"
     assert summary["Qwen/Qwen3-32B", "closed-book"]["deepspecs_win_vs_anchor"] == ""
     markdown = (out / "summary.md").read_text(encoding="utf-8")
     assert "70.0% [39.7%, 89.2%]" in markdown
     assert "30.00" in markdown
+    assert ("| deepspecs |" in markdown) == (with_judge == 2)

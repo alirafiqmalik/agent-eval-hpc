@@ -33,20 +33,24 @@ kind = "judge"
 """
 
 
-def collect(run_dirs):
+def collect(run_dirs, new_conditions=()):
     answers = defaultdict(dict)
     duplicates = Counter()
     models = set()
+    new_systems = set()
+    conditions = {*CONDITIONS, *new_conditions}
     for run in run_dirs:
-        for path, files in iter_run_trials(run):
+        for _, files in iter_run_trials(run):
             result = json.loads(files["result.json"])
             model = ((result.get("config") or {}).get("agent") or {}).get("model_name")
             condition = (result.get("agent_info") or {}).get("name")
             if model and condition in CONDITIONS:
                 models.add(model)
-            if not model or condition not in CONDITIONS:
+            if not model or condition not in conditions:
                 continue
             system = f"{model}|{condition}"
+            if condition in new_conditions:
+                new_systems.add(system)
             if "verifier/details.json" not in files or "agent/answer.json" not in files:
                 continue
             details = json.loads(files["verifier/details.json"])
@@ -62,28 +66,32 @@ def collect(run_dirs):
                 duplicates[system] += 1
                 continue
             answers[item][system] = text
-    systems = {f"{model}|{condition}" for model in models for condition in CONDITIONS}
+    systems = (
+        new_systems
+        if new_conditions
+        else {f"{model}|{condition}" for model in models for condition in CONDITIONS}
+    )
     return answers, systems, dict(duplicates)
 
 
-def comparisons(systems, anchor):
+def comparisons(systems, anchor, incremental=False):
     scheduled = set()
     for system in systems:
         model, condition = system.rsplit("|", 1)
         if condition != "closed-book":
             scheduled.add(tuple(sorted((system, f"{model}|closed-book"))))
-        if condition == "telco-rag":
+        if condition == "telco-rag" or incremental:
             scheduled.add(tuple(sorted((system, f"{model}|basic-rag"))))
         if system != anchor:
             scheduled.add(tuple(sorted((system, anchor))))
     return sorted(scheduled)
 
 
-def write_task(directory, row, answers, scheduled, anchor):
+def write_task(directory, row, answers, scheduled, anchor, point_systems):
     labels = {system: f"c{number:02d}" for number, system in enumerate(sorted(answers), 1)}
     mapping = {label: system for system, label in labels.items()}
     pairs = [[labels[a], labels[b]] for a, b in scheduled if a in labels and b in labels]
-    pointwise = list(mapping)
+    pointwise = [label for label, system in mapping.items() if system in point_systems]
     public = dict(
         id=row["id"],
         question=row["question"],
@@ -131,14 +139,27 @@ def write_task(directory, row, answers, scheduled, anchor):
     return len(pairs)
 
 
-def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR):
+def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR, *, new_conditions=()):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", round_name):
         raise ValueError("Round must be a single directory name")
-    answers, systems, duplicates = collect(run_dirs)
-    if not answers:
-        raise ValueError("No nonempty DeepSpecs candidate answers in the collected logs")
-    systems.add(anchor)
-    scheduled = comparisons(systems, anchor)
+    if any(
+        condition in CONDITIONS or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", condition)
+        for condition in new_conditions
+    ):
+        raise ValueError("New conditions must be distinct from the original conditions")
+    answers, systems, duplicates = collect(run_dirs, new_conditions)
+    if new_conditions:
+        point_systems = systems
+        scheduled = comparisons(point_systems, anchor, incremental=True)
+        systems = point_systems | {system for pair in scheduled for system in pair}
+        eligible = {item for item, values in answers.items() if point_systems & values.keys()}
+    else:
+        systems.add(anchor)
+        point_systems = systems
+        scheduled = comparisons(systems, anchor)
+        eligible = answers.keys()
+    if not eligible:
+        raise ValueError("No nonempty DeepSpecs candidate answers for the requested conditions")
     rows = {}
     for line in (private / "offline/deepspecs.jsonl").read_text(encoding="utf-8").splitlines():
         row = json.loads(line)
@@ -146,7 +167,7 @@ def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR):
         if not re.fullmatch(r"deepspecs-[0-9]{3}", item) or item in rows:
             raise ValueError(f"Invalid or duplicate DeepSpecs item {item!r}")
         rows[item] = row
-    if unknown := answers.keys() - rows.keys():
+    if unknown := eligible - rows.keys():
         raise ValueError(f"No reference for DeepSpecs items {sorted(unknown)}")
 
     destination = private / "judge" / round_name
@@ -163,13 +184,25 @@ def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR):
             if absent := sorted(systems - available.keys()):
                 missing.update(absent)
                 missing_items[item] = absent
-            if available:
-                count_pairs += write_task(stage / item, row, available, scheduled, anchor)
+            if item in eligible:
+                if new_conditions:
+                    relevant = point_systems | {
+                        system
+                        for a, b in scheduled
+                        if a in available and b in available
+                        for system in (a, b)
+                    }
+                    available = {
+                        system: text for system, text in available.items() if system in relevant
+                    }
+                count_pairs += write_task(
+                    stage / item, row, available, scheduled, anchor, point_systems
+                )
         manifest = dict(
             anchor=anchor,
             systems=sorted(systems),
             reference_items=len(rows),
-            tasks=len(answers),
+            tasks=len(eligible),
             comparisons=count_pairs,
             skipped_comparisons=len(scheduled) * len(rows) - count_pairs,
             missing_candidates=sum(missing.values()),
@@ -188,6 +221,7 @@ def main():
     parser.add_argument("--round", required=True)
     parser.add_argument("--private-dir", default=DEFAULT_PRIVATE, type=Path)
     parser.add_argument("--anchor", help="MODEL:CONDITION")
+    parser.add_argument("--new-condition", action="append", default=[], metavar="NAME")
     args = parser.parse_args()
     anchor = DEFAULT_ANCHOR
     if args.anchor is not None:
@@ -195,7 +229,11 @@ def main():
         if not model or condition not in CONDITIONS:
             parser.error("--anchor must be MODEL:CONDITION")
         anchor = f"{model}|{condition}"
-    print(make_tasks(args.run_dirs, args.private_dir, args.round, anchor))
+    print(
+        make_tasks(
+            args.run_dirs, args.private_dir, args.round, anchor, new_conditions=args.new_condition
+        )
+    )
 
 
 if __name__ == "__main__":
