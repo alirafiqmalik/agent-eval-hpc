@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .rows import PHASES, Allocation, CallRow, Collection, GpuSample, Scalar, TrialRow
+from .vllm import SNAPSHOTS, metric_deltas, summarize_metrics
 
 type TrialFiles = dict[str, bytes]
 
@@ -25,6 +26,14 @@ RUN_FILES = (
 
 def iter_run_trials(run: Path, *, from_archive: bool = False) -> Iterator[tuple[Path, TrialFiles]]:
     """Yield result directories and their selected files, including job-level results."""
+    for directory, files in iter_run_artifacts(run, from_archive=from_archive):
+        if "result.json" in files:
+            yield directory, files
+
+
+def iter_run_artifacts(
+    run: Path, *, from_archive: bool = False
+) -> Iterator[tuple[Path, TrialFiles]]:
     logs = run / "logs"
     if logs.is_dir() and not from_archive:
         for result in sorted(logs.rglob("result.json")):
@@ -35,6 +44,13 @@ def iter_run_trials(run: Path, *, from_archive: bool = False) -> Iterator[tuple[
                 except OSError:
                     continue
             yield result.parent, files
+        snapshots = {}
+        for name in SNAPSHOTS:
+            path = run / name
+            if path.is_file():
+                snapshots[path.name] = path.read_bytes()
+        if snapshots:
+            yield logs / "vllm-metrics", snapshots
         return
 
     archives = sorted(run.rglob("harbor-jobs.tar.gz"))
@@ -44,8 +60,9 @@ def iter_run_trials(run: Path, *, from_archive: bool = False) -> Iterator[tuple[
     # yielding in the same order as the on-disk result paths.
     directories: dict[Path, TrialFiles] = {}
     suffixes = [(name, Path(name).parts) for name in RUN_FILES]
-    basenames = {parts[-1] for _, parts in suffixes}
+    basenames = {parts[-1] for _, parts in suffixes} | {"start.prom", "end.prom"}
     for archive in archives:
+        snapshots = {}
         with tarfile.open(archive, "r|gz") as bundle:
             for member in bundle:
                 path = Path(member.name)
@@ -56,6 +73,12 @@ def iter_run_trials(run: Path, *, from_archive: bool = False) -> Iterator[tuple[
                     or ".." in path.parts
                 ):
                     continue
+                if path.as_posix() in SNAPSHOTS:
+                    stream = bundle.extractfile(member)
+                    assert stream is not None
+                    with stream:
+                        snapshots[path.name] = stream.read()
+                    continue
                 for name, suffix in suffixes:
                     if len(path.parts) > len(suffix) and path.parts[-len(suffix) :] == suffix:
                         directory = run.joinpath(*path.parts[: -len(suffix)])
@@ -64,6 +87,8 @@ def iter_run_trials(run: Path, *, from_archive: bool = False) -> Iterator[tuple[
                         with stream:
                             directories.setdefault(directory, {})[name] = stream.read()
                         break
+        if snapshots:
+            yield archive / "logs/vllm-metrics", snapshots
     for directory in sorted(directories):
         files = directories.pop(directory)
         if "result.json" in files:
@@ -295,7 +320,11 @@ def read_gpu(run: Path, data: Collection) -> None:
 def collect(runs: list[Path], *, from_archive: bool = False) -> Collection:
     data = Collection()
     for run in dict.fromkeys(path.resolve() for path in runs):
-        for directory, files in iter_run_trials(run, from_archive=from_archive):
+        metrics = []
+        for directory, files in iter_run_artifacts(run, from_archive=from_archive):
+            if "result.json" not in files:
+                metrics.append(metric_deltas(files))
+                continue
             result = read_object(files.get("result.json", b""))
             if isinstance(result.get("stats"), dict) and "trial_name" not in result:
                 data.job_results += 1
@@ -305,5 +334,7 @@ def collect(runs: list[Path], *, from_archive: bool = False) -> Collection:
                 data.calls.extend(calls)
             else:
                 data.malformed_results += 1
+        if metrics:
+            data.vllm_metrics.append({"run_dir": str(run), **summarize_metrics(metrics)})
         read_gpu(run, data)
     return data

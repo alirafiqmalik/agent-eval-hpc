@@ -266,6 +266,9 @@ def test_allocation_entrypoint_attests_endpoint_and_aborts_on_server_loss(tmp_pa
         "from http.server import BaseHTTPRequestHandler,HTTPServer\n"
         "class Handler(BaseHTTPRequestHandler):\n"
         " def do_GET(self):\n"
+        "  if self.path=='/metrics':\n"
+        "   self.send_response(200);self.end_headers();\n"
+        "   self.wfile.write(b'vllm:prompt_tokens_total 0\\n');return\n"
         "  if self.headers.get('Authorization')!='Bearer '+os.environ['VLLM_API_KEY']:\n"
         "   self.send_response(401);self.end_headers();return\n"
         "  self.send_response(200);self.end_headers()\n"
@@ -317,4 +320,8 @@ def test_allocation_entrypoint_attests_endpoint_and_aborts_on_server_loss(tmp_pa
     (fetched / "harbor-jobs.tar.gz").write_bytes((output / "harbor-jobs.tar.gz").read_bytes())
     unpack_run(fetched)
     assert (fetched / "logs/model-server.log").is_file()
+    metrics = fetched / "logs/vllm-metrics"
+    assert (metrics / "start.prom").read_text() == "vllm:prompt_tokens_total 0\n"
+    assert (metrics / "end.prom").is_file() != server_dies
+    assert not list(metrics.glob("*.tmp"))
     assert json.loads((fetched / "results/model-endpoint.json").read_text()) == receipt

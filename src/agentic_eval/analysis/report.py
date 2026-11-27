@@ -20,6 +20,7 @@ from .tables import (
     total_tokens,
     trial_record,
 )
+from .vllm import METRICS as VLLM_METRICS
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_tokens", "total_tokens")
 LATENCY_FIELDS = ("latency_s", "ttft_s")
@@ -183,6 +184,7 @@ def write_report(
         "calls": (calls, (*columns(CallRow), "system")),
         "allocations": ([asdict(row) for row in data.allocations], columns(Allocation)),
         "gpu_samples": (gpu, columns(GpuSample)),
+        "vllm_metrics": (data.vllm_metrics, ("run_dir", *VLLM_METRICS)),
         "scorecard": (scorecard, ("system", *group_columns(group), *score_fields)),
         "per_category": (categories, ("system", *category_fields, *score_fields)),
         "pairwise": (pairwise, PAIR_FIELDS),

@@ -88,6 +88,7 @@ class Collection:
     trials: list[TrialRow] = field(default_factory=list)
     calls: list[CallRow] = field(default_factory=list)
     gpu_samples: list[GpuSample] = field(default_factory=list)
+    vllm_metrics: list[dict[str, str | float | None]] = field(default_factory=list)
     allocations: list[Allocation] = field(default_factory=list)
     job_results: int = 0
     malformed_results: int = 0

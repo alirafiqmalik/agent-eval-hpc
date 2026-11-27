@@ -115,7 +115,8 @@ def test_report_on_harbor_run(tmp_path, monkeypatch, capsys):
     summary = json.loads((out / "report.json").read_text())
     assert summary["job_results_skipped"] == summary["malformed_results_skipped"] == 1
     assert "Plots skipped" in summary["plot_note"]
-    assert len(summary["tables"]) == 13
+    assert summary["tables"]["vllm_metrics"] == "vllm_metrics.csv"
+    assert csv_rows(out / "vllm_metrics.csv") == []
     assert all((out / name).is_file() for name in summary["tables"].values())
     a = next(row for row in summary["overall"] if row["system"] == '["a","model"]')
     assert (a["n"], a["scored"], a["primary_scored"], a["passed"], a["errors"]) == (4, 3, 2, 1, 1)
@@ -209,6 +210,37 @@ def test_archive_only_report_matches_unpacked_tables(tmp_path, monkeypatch):
     (run / "logs/job/agent-passed/task.toml").write_text('[metadata]\nvariant = "fixture"\n')
     dump(run / "logs/job/result.json", {"stats": {}})
     dump(run / "logs/job/lock.json", {})
+    metrics = run / "logs/vllm-metrics"
+    metrics.mkdir()
+    (metrics / "start.prom").write_text(
+        "# TYPE vllm:request_success_total counter\n"
+        'vllm:request_success_total{model_name="a model",finished_reason="stop"} 2\n'
+        "vllm:prompt_tokens_total 20.0\n"
+        "vllm:generation_tokens_total 6\n"
+        "vllm:prefix_cache_hits_total 4\n"
+        "vllm:e2e_request_latency_seconds_sum 1.0\n"
+        "vllm:e2e_request_latency_seconds_count 2\n"
+        "vllm:request_queue_time_seconds_sum 0.25\n"
+        "vllm:request_prefill_time_seconds_count 2\n"
+        "vllm:request_decode_time_seconds_count 2\n"
+        "vllm:time_to_first_token_seconds_count 2\n"
+        "vllm:request_inference_time_seconds_count 2\n"
+    )
+    (metrics / "end.prom").write_text(
+        'vllm:request_success_total{model_name="a model",finished_reason="stop"} 5\n'
+        'vllm:request_success_total{model_name="a model",finished_reason="length"} 1\n'
+        "vllm:prompt_tokens_total 60.0\n"
+        "vllm:generation_tokens_total 18\n"
+        "vllm:prefix_cache_hits_total 12\n"
+        "vllm:e2e_request_latency_seconds_sum 5.5\n"
+        "vllm:e2e_request_latency_seconds_count 6\n"
+        'vllm:e2e_request_latency_seconds_bucket{le="+Inf"} 6\n'
+        "vllm:request_queue_time_seconds_sum 0.75\n"
+        "vllm:request_prefill_time_seconds_count 6\n"
+        "vllm:request_decode_time_seconds_count 6\n"
+        "vllm:time_to_first_token_seconds_count 6\n"
+        "vllm:request_inference_time_seconds_count 6\n"
+    )
     unpacked, archived = (tmp_path / name for name in ("unpacked", "archived"))
     assert main(["report", str(run), "--out", str(unpacked)]) == 0
 
@@ -218,12 +250,26 @@ def test_archive_only_report_matches_unpacked_tables(tmp_path, monkeypatch):
         # Interleave the trials' files to exercise grouping independently of tar order.
         files = sorted(run.rglob("*.json"), key=lambda path: path.name)
         files.extend(run.rglob("*.toml"))
+        files.extend(metrics.glob("*.prom"))
         for path in files:
             bundle.add(path, arcname=path.relative_to(run))
     assert main(["report", str(run), "--out", str(archived), "--from-archive"]) == 0
     assert (unpacked / "trials.csv").read_bytes() == (archived / "trials.csv").read_bytes()
     (run / "logs").rename(tmp_path / "original-logs")
     assert main(["report", str(run), "--out", str(archived)]) == 0
-    for name in ("trials.csv", "calls.csv", "scorecard.csv", "report.json"):
+    for name in ("trials.csv", "calls.csv", "scorecard.csv", "report.json", "vllm_metrics.csv"):
         assert (unpacked / name).read_bytes() == (archived / name).read_bytes()
     assert not (run / "logs").exists()
+
+    [row] = csv_rows(archived / "vllm_metrics.csv")
+    assert row["run_dir"] == str(run)
+    assert row["request_count"] == "4.0"
+    assert row["prompt_tokens"] == "40.0"
+    assert row["generation_tokens"] == "12.0"
+    assert row["prefix_cache_hits"] == "8.0"
+    assert row["prefix_cache_queries"] == ""
+    assert row["e2e_seconds_sum"] == "4.5"
+    assert row["queue_seconds_sum"] == "0.5"
+    assert row["queue_seconds_count"] == ""
+    for phase in ("e2e", "prefill", "decode", "ttft", "inference"):
+        assert row[f"{phase}_seconds_count"] == "4.0"

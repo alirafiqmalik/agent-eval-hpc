@@ -99,6 +99,17 @@ launch_args=()
 server_pid=""
 harbor_pid=""
 cleanup_pid=""
+model_ready=0
+scrape_metrics() {
+    local snapshot="${jobs_dir}/vllm-metrics/$1.prom"
+    if mkdir -p -- "${jobs_dir}/vllm-metrics" &&
+        curl --noproxy '*' --fail --silent --show-error --max-time 5 \
+            "http://127.0.0.1:${port}/metrics" -o "${snapshot}.tmp" &&
+        mv -- "${snapshot}.tmp" "${snapshot}"; then
+        return
+    fi
+    rm -f -- "${snapshot}.tmp" || true
+}
 cleanup() {
     status=$?
     if [[ -n "${harbor_pid}" ]]; then
@@ -114,6 +125,9 @@ cleanup() {
         wait "${cleanup_pid}" 2>/dev/null || true
     fi
     if [[ -n "${server_pid}" ]]; then
+        if [[ "${model_ready}" == 1 ]]; then
+            scrape_metrics end
+        fi
         kill "${server_pid}" >/dev/null 2>&1 || true
         wait "${server_pid}" 2>/dev/null || true
     fi
@@ -238,6 +252,8 @@ if [[ "${mode}" == local ]]; then
         exit 1
     fi
 
+    model_ready=1
+    scrape_metrics start
     source "${output_dir}/model-endpoint.env"
     launch_args+=(--base-url "${OPENAI_BASE_URL}")
 elif [[ "${mode}" == external ]]; then
