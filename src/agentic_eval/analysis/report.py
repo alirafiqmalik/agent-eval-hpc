@@ -91,8 +91,9 @@ def write_report(
     baseline: str | None = None,
     expected: list[str] | None = None,
     dedupe: bool = False,
+    from_archive: bool = False,
 ) -> Path:
-    data = collect(runs)
+    data = collect(runs, from_archive=from_archive)
     trials = [trial_record(trial) for trial in data.trials]
     known_fields = set(columns(TrialRow)) - {"rewards", "extras"}
     available = known_fields | {key for row in trials for key in row}
@@ -306,6 +307,9 @@ def comma_fields(value: str) -> tuple[str, ...]:
 def add_report_parser(actions) -> None:
     command: ArgumentParser = actions.add_parser("report", help="summarize fetched Harbor runs")
     command.add_argument("runs", metavar="RUN_DIR", nargs="+", type=Path)
+    command.add_argument(
+        "--from-archive", action="store_true", help="read archives even if logs exist"
+    )
     command.add_argument("--out", required=True, type=Path)
     command.add_argument("--system", default="agent,model", help="fields that identify a system")
     command.add_argument("--group", help="comma-separated scorecard grouping fields")
@@ -344,4 +348,5 @@ def run_report(args: Namespace) -> Path:
         baseline=args.baseline,
         expected=expected,
         dedupe=args.dedupe,
+        from_archive=args.from_archive,
     )

@@ -1,20 +1,82 @@
 import csv
 import json
 import math
+import tarfile
 import tomllib
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
 from .rows import PHASES, Allocation, CallRow, Collection, GpuSample, Scalar, TrialRow
+
+type TrialFiles = dict[str, bytes]
+
+RUN_FILES = (
+    "result.json",
+    "lock.json",
+    "agent/trajectory.json",
+    "agent/answer.json",
+    "agent/rag_trace.json",
+    "verifier/details.json",
+    "task/task.toml",
+    "task.toml",
+)
+
+
+def iter_run_trials(run: Path, *, from_archive: bool = False) -> Iterator[tuple[Path, TrialFiles]]:
+    """Yield result directories and their selected files, including job-level results."""
+    logs = run / "logs"
+    if logs.is_dir() and not from_archive:
+        for result in sorted(logs.rglob("result.json")):
+            files = {}
+            for name in RUN_FILES:
+                try:
+                    files[name] = (result.parent / name).read_bytes()
+                except OSError:
+                    continue
+            yield result.parent, files
+        return
+
+    archives = sorted(run.rglob("harbor-jobs.tar.gz"))
+    if not archives:
+        raise ValueError(f"Run has no logs directory or Harbor archive: {run}")
+    # Tar order can interleave files from different trials. Group by directory before
+    # yielding in the same order as the on-disk result paths.
+    directories: dict[Path, TrialFiles] = {}
+    suffixes = [(name, Path(name).parts) for name in RUN_FILES]
+    basenames = {parts[-1] for _, parts in suffixes}
+    for archive in archives:
+        with tarfile.open(archive, "r|gz") as bundle:
+            for member in bundle:
+                path = Path(member.name)
+                if (
+                    not member.isfile()
+                    or path.name not in basenames
+                    or path.parts[:1] != ("logs",)
+                    or ".." in path.parts
+                ):
+                    continue
+                for name, suffix in suffixes:
+                    if len(path.parts) > len(suffix) and path.parts[-len(suffix) :] == suffix:
+                        directory = run.joinpath(*path.parts[: -len(suffix)])
+                        stream = bundle.extractfile(member)
+                        assert stream is not None
+                        with stream:
+                            directories.setdefault(directory, {})[name] = stream.read()
+                        break
+    for directory in sorted(directories):
+        files = directories.pop(directory)
+        if "result.json" in files:
+            yield directory, files
 
 
 def mapping(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def read_object(path: Path) -> dict:
+def read_object(source: Path | bytes) -> dict:
     try:
-        return mapping(json.loads(path.read_text()))
+        return mapping(json.loads(source.read_bytes() if isinstance(source, Path) else source))
     except (OSError, ValueError):
         return {}
 
@@ -112,17 +174,19 @@ def usage(agent_result: dict, final: dict, calls: list[CallRow]) -> dict:
     return totals
 
 
-def task_metadata(directory: Path) -> dict:
-    for path in (directory / "task.toml", directory / "task" / "task.toml"):
-        try:
-            with path.open("rb") as stream:
-                return mapping(tomllib.load(stream).get("metadata"))
-        except (OSError, ValueError):
-            continue
+def task_metadata(files: TrialFiles) -> dict:
+    for name in ("task.toml", "task/task.toml"):
+        if name in files:
+            try:
+                return mapping(tomllib.loads(files[name].decode()).get("metadata"))
+            except ValueError:
+                continue
     return {}
 
 
-def read_trial(run: Path, path: Path, result: dict) -> tuple[TrialRow, list[CallRow]]:
+def read_trial(
+    run: Path, directory: Path, files: TrialFiles, result: dict
+) -> tuple[TrialRow, list[CallRow]]:
     config = mapping(result.get("config"))
     configured_agent = mapping(config.get("agent"))
     configured_task = mapping(config.get("task"))
@@ -131,12 +195,12 @@ def read_trial(run: Path, path: Path, result: dict) -> tuple[TrialRow, list[Call
     model = string(configured_agent.get("model_name")) or string(
         mapping(agent.get("model_info")).get("name")
     )
-    trajectory = read_object(path.parent / "agent" / "trajectory.json")
+    trajectory = read_object(files.get("agent/trajectory.json", b""))
     steps = trajectory.get("steps")
-    key = str(path.parent)
+    key = str(directory)
     calls = call_rows(steps, key, model) if isinstance(steps, list) else []
     final = mapping(trajectory.get("final_metrics"))
-    details = task_metadata(path.parent) | read_object(path.parent / "verifier" / "details.json")
+    details = task_metadata(files) | read_object(files.get("verifier/details.json", b""))
     rewards = {
         key: parsed
         for key, value in mapping(mapping(result.get("verifier_result")).get("rewards")).items()
@@ -145,7 +209,7 @@ def read_trial(run: Path, path: Path, result: dict) -> tuple[TrialRow, list[Call
     dataset = string(result.get("source")) or string(configured_task.get("source"))
     namespace = string(details.get("benchmark")) or dataset
     task = result["task_name"]
-    job_path = path.parent.parent
+    job_path = directory.parent
     return TrialRow(
         trial_key=key,
         run_dir=str(run),
@@ -228,18 +292,15 @@ def read_gpu(run: Path, data: Collection) -> None:
                     )
 
 
-def collect(runs: list[Path]) -> Collection:
+def collect(runs: list[Path], *, from_archive: bool = False) -> Collection:
     data = Collection()
     for run in dict.fromkeys(path.resolve() for path in runs):
-        logs = run / "logs"
-        if not logs.is_dir():
-            raise ValueError(f"Run has no logs directory: {run}")
-        for path in sorted(logs.rglob("result.json")):
-            result = read_object(path)
+        for directory, files in iter_run_trials(run, from_archive=from_archive):
+            result = read_object(files.get("result.json", b""))
             if isinstance(result.get("stats"), dict) and "trial_name" not in result:
                 data.job_results += 1
             elif all(isinstance(result.get(key), str) for key in ("task_name", "trial_name")):
-                trial, calls = read_trial(run, path, result)
+                trial, calls = read_trial(run, directory, files, result)
                 data.trials.append(trial)
                 data.calls.extend(calls)
             else:

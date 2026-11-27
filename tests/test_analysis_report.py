@@ -1,6 +1,7 @@
 import csv
 import json
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -197,3 +198,32 @@ def test_dedupe_keeps_one_scored_trial_per_system_and_item(tmp_path):
     out_all = tmp_path / "report-all"
     assert main(["report", str(first), str(rerun), "--out", str(out_all)]) == 0
     assert csv_rows(out_all / "scorecard.csv")[0]["n"] == "4"
+
+
+def test_archive_only_report_matches_unpacked_tables(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    run = tmp_path / "run"
+    trajectory = {"steps": [{"step_id": 1, "metrics": {"prompt_tokens": 10}}]}
+    trial(run, "agent", "passed", {"reward": 1}, trajectory)
+    trial(run, "agent", "failed", {"reward": 0}, trajectory)
+    (run / "logs/job/agent-passed/task.toml").write_text('[metadata]\nvariant = "fixture"\n')
+    dump(run / "logs/job/result.json", {"stats": {}})
+    dump(run / "logs/job/lock.json", {})
+    unpacked, archived = (tmp_path / name for name in ("unpacked", "archived"))
+    assert main(["report", str(run), "--out", str(unpacked)]) == 0
+
+    evaluation = run / "evaluation"
+    evaluation.mkdir()
+    with tarfile.open(evaluation / "harbor-jobs.tar.gz", "w:gz") as bundle:
+        # Interleave the trials' files to exercise grouping independently of tar order.
+        files = sorted(run.rglob("*.json"), key=lambda path: path.name)
+        files.extend(run.rglob("*.toml"))
+        for path in files:
+            bundle.add(path, arcname=path.relative_to(run))
+    assert main(["report", str(run), "--out", str(archived), "--from-archive"]) == 0
+    assert (unpacked / "trials.csv").read_bytes() == (archived / "trials.csv").read_bytes()
+    (run / "logs").rename(tmp_path / "original-logs")
+    assert main(["report", str(run), "--out", str(archived)]) == 0
+    for name in ("trials.csv", "calls.csv", "scorecard.csv", "report.json"):
+        assert (unpacked / name).read_bytes() == (archived / name).read_bytes()
+    assert not (run / "logs").exists()

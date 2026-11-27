@@ -8,6 +8,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agentic_eval.analysis.collect import iter_run_trials
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_PRIVATE = HERE.parents[3] / "experiments/private/telecom-qa"
 DEFAULT_ANCHOR = "Qwen/Qwen3-32B|closed-book"
@@ -35,10 +37,8 @@ def collect(run_dirs):
     answers = defaultdict(dict)
     models = set()
     for run in run_dirs:
-        for path in sorted((run / "logs").rglob("result.json")):
-            details_path = path.parent / "verifier/details.json"
-            answer_path = path.parent / "agent/answer.json"
-            result = json.loads(path.read_text())
+        for path, files in iter_run_trials(run):
+            result = json.loads(files["result.json"])
             model = ((result.get("config") or {}).get("agent") or {}).get("model_name")
             condition = (result.get("agent_info") or {}).get("name")
             if model and condition in CONDITIONS:
@@ -46,12 +46,12 @@ def collect(run_dirs):
             if not model or condition not in CONDITIONS:
                 continue
             system = f"{model}|{condition}"
-            if not details_path.is_file() or not answer_path.is_file():
+            if "verifier/details.json" not in files or "agent/answer.json" not in files:
                 continue
-            details = json.loads(details_path.read_text())
+            details = json.loads(files["verifier/details.json"])
             if details.get("benchmark") != "deepspecs":
                 continue
-            text = json.loads(answer_path.read_text()).get("text")
+            text = json.loads(files["agent/answer.json"]).get("text")
             if not isinstance(text, str) or not text.strip():
                 continue
             item = details["id"]
@@ -129,9 +129,6 @@ def write_task(directory, row, answers, scheduled, anchor):
 def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", round_name):
         raise ValueError("Round must be a single directory name")
-    for run in run_dirs:
-        if not (run / "logs").is_dir():
-            raise ValueError(f"Missing collected logs directory under {run}")
     answers, systems = collect(run_dirs)
     if not answers:
         raise ValueError("No nonempty DeepSpecs candidate answers in the collected logs")

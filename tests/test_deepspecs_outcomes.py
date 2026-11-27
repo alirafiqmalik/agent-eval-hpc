@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 
 from test_analysis_report import csv_rows, dump
 from test_telco_rag_index import TOOLS
@@ -158,3 +159,30 @@ def test_generated_tasks_oracle_outcomes_and_report(tmp_path, monkeypatch):
     report_pairs = csv_rows(report / "vs_baseline.csv")
     assert len(report_pairs) == 3
     assert {row["system_b"] for row in report_pairs} == {f'["closed-book","{ANCHOR}"]'}
+
+
+def test_make_tasks_matches_archive_only_run(tmp_path):
+    private = tmp_path / "private"
+    run, unpacked = make_synthetic_round(tmp_path, private)
+    evaluation = run / "evaluation"
+    evaluation.mkdir()
+    with tarfile.open(evaluation / "harbor-jobs.tar.gz", "w:gz") as bundle:
+        bundle.add(run / "logs", arcname="./logs")
+    (run / "logs").rename(tmp_path / "original-logs")
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "judge/make_tasks.py"),
+            str(run),
+            "--round",
+            "archive",
+            "--private-dir",
+            str(private),
+        ],
+        check=True,
+    )
+    archived = private / "judge/archive"
+    assert {
+        p.relative_to(unpacked): p.read_bytes() for p in unpacked.rglob("*") if p.is_file()
+    } == {p.relative_to(archived): p.read_bytes() for p in archived.rglob("*") if p.is_file()}
+    assert not (run / "logs").exists()
