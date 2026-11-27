@@ -60,6 +60,7 @@ def test_run_submits_then_collects_same_campaign(tmp_path, monkeypatch):
         receipt=receipt,
         record=lambda: calls.append(("record", "example")),
     )
+    monkeypatch.setattr(unity_eval, "repository_root", lambda job: tmp_path)
     monkeypatch.setattr(unity_eval, "validate_experiment", lambda job, **kwargs: None)
     monkeypatch.setattr(unity_eval, "submission_for", lambda *args, **kwargs: submission)
     monkeypatch.setattr(
@@ -151,6 +152,7 @@ def test_archive_only_download_writes_manifest(tmp_path, monkeypatch, entry_poin
             return [{"path": archive.name, "verified_path": str(archive)}]
 
     entry = cli if entry_point == "fetch" else unity_eval
+    monkeypatch.setattr(unity_eval, "repository_root", lambda job: tmp_path)
     monkeypatch.setattr(entry, "load_runner", lambda *args: Runner())
     monkeypatch.setattr(
         entry,

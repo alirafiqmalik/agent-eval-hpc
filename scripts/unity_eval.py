@@ -10,7 +10,7 @@ from http.client import RemoteDisconnected
 from pathlib import Path
 from urllib.error import URLError
 
-from agentic_eval.jobs import add_selection_args, validate_experiment
+from agentic_eval.jobs import add_selection_args, repository_root, validate_experiment
 from agentic_eval.launch import post_run, unpack_run, write_evaluation_manifest
 from agentic_eval.unity import submission_for
 from runners.discovery import load_runner
@@ -146,8 +146,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.poll_seconds <= 0:
         raise ValueError("--poll-seconds must be positive")
-    root = Path(__file__).resolve().parents[1]
     job = args.job.resolve()
+    # The job's checkout is the bundle the campaign attests, wherever this script lives.
+    root = repository_root(job)
     output = args.output or job.parent / "output" / args.run_id
     submission = submission_for(
         root,
