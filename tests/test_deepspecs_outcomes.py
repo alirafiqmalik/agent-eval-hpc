@@ -108,6 +108,8 @@ def test_generated_tasks_oracle_outcomes_and_report(tmp_path, monkeypatch):
     judge_run = tmp_path / "judge-run"
     for directory in sorted(round_path.glob("deepspecs-*")):
         oracle(directory, judge_run / "logs/job" / directory.name)
+        # Every Harbor trial directory has a result.json; the run reader keys on it.
+        dump(judge_run / "logs/job" / directory.name / "result.json", {"task_name": directory.name})
 
     logs = judge_run / "logs/job" / ITEMS[0]
     path = logs / "agent/judgments.json"

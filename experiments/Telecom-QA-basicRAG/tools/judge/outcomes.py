@@ -6,6 +6,8 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from agentic_eval.analysis.collect import iter_run_trials
+
 REVERSE = {"a": "b", "b": "a", "tie": "tie"}
 
 
@@ -32,11 +34,17 @@ def record_rate(matchups, system, opponent):
     )
 
 
-def export(run, out):
-    logs = run / "logs"
-    if not logs.is_dir():
-        raise ValueError(f"Missing collected logs directory under {run}")
-    paths = sorted(logs.rglob("verifier/details.json"))
+def judged_details(runs):
+    """Yield each judge trial's details from unpacked logs or fetched archives."""
+    for run in runs:
+        for path, files in iter_run_trials(run):
+            if "verifier/details.json" in files:
+                yield path, json.loads(files["verifier/details.json"])
+
+
+def export(runs, out):
+    if isinstance(runs, Path):
+        runs = [runs]
     pairs, points = [], []
     matchups = defaultdict(Counter)
     positions = defaultdict(Counter)
@@ -45,8 +53,7 @@ def export(run, out):
     seen = set()
     systems = set()
     anchor = None
-    for path in paths:
-        details = json.loads(path.read_text(encoding="utf-8"))
+    for path, details in judged_details(runs):
         if details.get("benchmark") != "deepspecs-judge":
             continue
         item = details["id"]
@@ -91,7 +98,7 @@ def export(run, out):
                 points.append(dict(item=item, system=mapping[row["label"]], score=score))
 
     if not seen:
-        raise ValueError(f"No graded DeepSpecs judge trials under {logs}")
+        raise ValueError(f"No graded DeepSpecs judge trials under {[str(run) for run in runs]}")
 
     summary = dict(
         anchor=anchor,
@@ -139,10 +146,10 @@ def position_summary(counts):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("judge_run_dir", type=Path)
+    parser.add_argument("judge_run_dirs", type=Path, nargs="+")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    export(args.judge_run_dir, args.out)
+    export(args.judge_run_dirs, args.out)
 
 
 if __name__ == "__main__":
