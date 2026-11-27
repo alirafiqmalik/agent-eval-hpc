@@ -2,10 +2,13 @@
 
 import argparse
 import json
+import math
 import re
 import shlex
 from collections import Counter, defaultdict
+from itertools import combinations
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 
 from agentic_eval.analysis.collect import iter_run_trials
@@ -33,11 +36,11 @@ kind = "judge"
 """
 
 
-def collect(run_dirs, new_conditions=()):
+def collect(run_dirs, new_conditions=(), *, full_round=False):
     answers = defaultdict(dict)
     duplicates = Counter()
     models = set()
-    new_systems = set()
+    requested_systems = set()
     conditions = {*CONDITIONS, *new_conditions}
     for run in run_dirs:
         for _, files in iter_run_trials(run):
@@ -46,11 +49,11 @@ def collect(run_dirs, new_conditions=()):
             condition = (result.get("agent_info") or {}).get("name")
             if model and condition in CONDITIONS:
                 models.add(model)
-            if not model or condition not in conditions:
+            if not model or not condition or (not full_round and condition not in conditions):
                 continue
             system = f"{model}|{condition}"
-            if condition in new_conditions:
-                new_systems.add(system)
+            if full_round or condition in new_conditions:
+                requested_systems.add(system)
             if "verifier/details.json" not in files or "agent/answer.json" not in files:
                 continue
             details = json.loads(files["verifier/details.json"])
@@ -67,11 +70,20 @@ def collect(run_dirs, new_conditions=()):
                 continue
             answers[item][system] = text
     systems = (
-        new_systems
-        if new_conditions
+        requested_systems
+        if full_round or new_conditions
         else {f"{model}|{condition}" for model in models for condition in CONDITIONS}
     )
     return answers, systems, dict(duplicates)
+
+
+def full_comparisons(systems, anchor):
+    by_model = defaultdict(list)
+    for system in sorted(systems):
+        by_model[system.rsplit("|", 1)[0]].append(system)
+    scheduled = {pair for group in by_model.values() for pair in combinations(group, 2)}
+    scheduled.update(tuple(sorted((system, anchor))) for system in systems if system != anchor)
+    return sorted(scheduled)
 
 
 def comparisons(systems, anchor, incremental=False):
@@ -139,7 +151,17 @@ def write_task(directory, row, answers, scheduled, anchor, point_systems):
     return len(pairs)
 
 
-def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR, *, new_conditions=()):
+def make_tasks(
+    run_dirs,
+    private,
+    round_name,
+    anchor=DEFAULT_ANCHOR,
+    *,
+    new_conditions=(),
+    full_round=False,
+    repeat_fraction=None,
+    repeat_seed=0,
+):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", round_name):
         raise ValueError("Round must be a single directory name")
     if any(
@@ -147,7 +169,11 @@ def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR, *, new_cond
         for condition in new_conditions
     ):
         raise ValueError("New conditions must be distinct from the original conditions")
-    answers, systems, duplicates = collect(run_dirs, new_conditions)
+    if full_round and new_conditions:
+        raise ValueError("Full and incremental rounds are mutually exclusive")
+    if repeat_fraction is not None and not 0 < repeat_fraction <= 1:
+        raise ValueError("Repeat fraction must be in (0, 1]")
+    answers, systems, duplicates = collect(run_dirs, new_conditions, full_round=full_round)
     if new_conditions:
         point_systems = systems
         scheduled = comparisons(point_systems, anchor, incremental=True)
@@ -156,7 +182,9 @@ def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR, *, new_cond
     else:
         systems.add(anchor)
         point_systems = systems
-        scheduled = comparisons(systems, anchor)
+        scheduled = (
+            full_comparisons(systems, anchor) if full_round else comparisons(systems, anchor)
+        )
         eligible = answers.keys()
     if not eligible:
         raise ValueError("No nonempty DeepSpecs candidate answers for the requested conditions")
@@ -211,6 +239,12 @@ def make_tasks(run_dirs, private, round_name, anchor=DEFAULT_ANCHOR, *, new_cond
             duplicate_answers_ignored=duplicates,
         )
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if repeat_fraction is not None:
+            count = math.ceil(len(eligible) * repeat_fraction)
+            selected = Random(repeat_seed).sample(sorted(eligible), count)
+            (stage / "repeat-tasks.txt").write_text(
+                "".join(f"{item}\n" for item in sorted(selected))
+            )
         stage.rename(destination)
     return destination
 
@@ -221,17 +255,32 @@ def main():
     parser.add_argument("--round", required=True)
     parser.add_argument("--private-dir", default=DEFAULT_PRIVATE, type=Path)
     parser.add_argument("--anchor", help="MODEL:CONDITION")
-    parser.add_argument("--new-condition", action="append", default=[], metavar="NAME")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--new-condition", action="append", default=[], metavar="NAME")
+    mode.add_argument(
+        "--full-round", action="store_true", help="compare every condition within each model"
+    )
+    parser.add_argument(
+        "--repeat-fraction", type=float, help="write a seeded subset to repeat-tasks.txt"
+    )
+    parser.add_argument("--repeat-seed", type=int, default=0)
     args = parser.parse_args()
     anchor = DEFAULT_ANCHOR
     if args.anchor is not None:
         model, _, condition = args.anchor.rpartition(":")
-        if not model or condition not in CONDITIONS:
+        if not model or not condition or (not args.full_round and condition not in CONDITIONS):
             parser.error("--anchor must be MODEL:CONDITION")
         anchor = f"{model}|{condition}"
     print(
         make_tasks(
-            args.run_dirs, args.private_dir, args.round, anchor, new_conditions=args.new_condition
+            args.run_dirs,
+            args.private_dir,
+            args.round,
+            anchor,
+            new_conditions=args.new_condition,
+            full_round=args.full_round,
+            repeat_fraction=args.repeat_fraction,
+            repeat_seed=args.repeat_seed,
         )
     )
 

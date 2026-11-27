@@ -1,5 +1,6 @@
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -273,3 +274,77 @@ def test_incremental_judge_round_scores_only_new_conditions(tmp_path):
     }
     assert f"{MODEL}|telco-rag" not in labels.values()
     oracle(round_path / ITEMS[0], tmp_path / "incremental-oracle")
+
+
+def test_full_judge_round_and_repeat_list(tmp_path):
+    private = tmp_path / "private"
+    run, _ = make_synthetic_round(tmp_path, private)
+    for result in run.rglob("result.json"):
+        data = json.loads(result.read_text())
+        if data["config"]["agent"]["model_name"] == MODEL:
+            data["config"]["agent"]["model_name"] = "Qwen/Qwen3-14B"
+            dump(result, data)
+    trial = run / "logs/job/extra"
+    dump(
+        trial / "result.json",
+        {
+            "config": {"agent": {"model_name": "Qwen/Qwen3-14B"}},
+            "agent_info": {"name": "deepspecs"},
+        },
+    )
+    dump(trial / "agent/answer.json", {"text": "The new answer."})
+    dump(trial / "verifier/details.json", {"id": ITEMS[0], "benchmark": "deepspecs"})
+
+    lists = []
+    for name in ("full", "full-again"):
+        subprocess.run(
+            [
+                sys.executable,
+                str(TOOLS / "judge/make_tasks.py"),
+                str(run),
+                "--private-dir",
+                str(private),
+                "--round",
+                name,
+                "--full-round",
+                "--repeat-fraction",
+                "0.5",
+                "--repeat-seed",
+                "17",
+            ],
+            check=True,
+        )
+        lists.append((private / "judge" / name / "repeat-tasks.txt").read_text().splitlines())
+    assert lists[0] == lists[1]
+    assert len(lists[0]) == 1 and lists[0][0] in ITEMS[:2]
+
+    task = private / "judge/full" / ITEMS[0]
+    expected = json.loads((task / "tests/expected.json").read_text())
+    labels = expected["systems"]
+    assert len(expected["pointwise"]) == len(labels) == 5
+    systems = {f"Qwen/Qwen3-14B|{condition}" for condition in (*CONDITIONS, "deepspecs")}
+    anchor = f"{ANCHOR}|closed-book"
+    assert set(labels.values()) == systems | {anchor}
+    assert {frozenset(labels[label] for label in pair) for pair in expected["comparisons"]} == {
+        frozenset((a, b)) for a in systems for b in systems | {anchor} if a != b
+    }
+    instruction = (task / "instruction.md").read_text()
+    assert "Qwen/" not in instruction and "deepspecs|" not in instruction
+
+    judge_run = tmp_path / "judge-run"
+    logs = judge_run / "logs/job" / ITEMS[0]
+    oracle(task, logs)
+    dump(logs / "result.json", {"task_name": ITEMS[0]})
+    out = tmp_path / "out"
+    subprocess.run(
+        [sys.executable, str(TOOLS / "judge/outcomes.py"), str(judge_run), "--out", str(out)],
+        check=True,
+    )
+    assert len(csv_rows(out / "pairs.csv")) == 10
+    assert len(csv_rows(out / "pointwise.csv")) == 5
+
+    plots = runpy.run_path(str(TOOLS / "eval/plots.py"))
+    own_closed, own_basic, anchor_rates, pointwise = plots["read_judge"](out)
+    extra = (14, "deepspecs")
+    assert [series[extra][0] for series in (own_closed, own_basic, anchor_rates)] == [0, 0, 1]
+    assert pointwise[extra][0] == 5
