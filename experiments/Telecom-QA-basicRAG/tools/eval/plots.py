@@ -6,15 +6,19 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from colorsys import hsv_to_rgb
 from pathlib import Path
 from statistics import mean
 
 from agentic_eval.analysis.stats import bootstrap_mean, wilson
 
 SIZES = (4, 8, 14, 32)
-COLORS = {"closed-book": "#4B5563", "basic-rag": "#0072B2", "telco-rag": "#B84C00"}
+# Closed-book is the gray no-retrieval reference; the retrieval conditions use
+# categorical slots that pass CVD and normal-vision separation on white.
+COLORS = {"closed-book": "#4B5563", "basic-rag": "#257DE0", "telco-rag": "#F47230"}
 STYLES = {"closed-book": "o-", "basic-rag": "s--", "telco-rag": "D:"}
+# Later conditions keep a fixed slot, so adding one never repaints another.
+EXTRA_STYLES = {"deepspecs": ("#00B894", "^-.")}
+FALLBACK_COLORS = ("#F2A600", "#EE7FAC", "#008A17", "#6A4CE2", "#EC4647")
 SYSTEMS = [(size, condition) for size in SIZES for condition in COLORS]
 ANCHOR = (32, "closed-book")
 BENCHMARK = "detail.benchmark"
@@ -41,10 +45,12 @@ def conditions(systems):
 def series_style(condition):
     if condition in COLORS:
         return COLORS[condition], STYLES[condition]
+    if condition in EXTRA_STYLES:
+        return EXTRA_STYLES[condition]
     digest = hashlib.sha256(condition.encode()).digest()
-    hue = int.from_bytes(digest[:2], "big") / 65536
-    markers = "^vP*Xh<>"
-    return hsv_to_rgb(hue, 0.8, 0.65), markers[digest[2] % len(markers)] + "-."
+    color = FALLBACK_COLORS[digest[0] % len(FALLBACK_COLORS)]
+    markers = "vP*Xh<>"
+    return color, markers[digest[2] % len(markers)] + "-."
 
 
 def report_system(row):
