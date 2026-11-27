@@ -1,3 +1,5 @@
+# TP2 on PCIe L40S hung after warmup on some nodes (2026-11-27); NCCL P2P and the
+# custom all-reduce are disabled for every tensor-parallel run.
 agent:
   model: openai/gpt-oss-120b
 job:
@@ -14,7 +16,7 @@ runner:
   model_server:
     context_length: 16384
     command: >-
-      vllm serve {model} --revision b5c939de8f754692c1647ca79fbf85e8c1e70f8a
+      env NCCL_P2P_DISABLE=1 vllm serve {model} --revision b5c939de8f754692c1647ca79fbf85e8c1e70f8a
       --port {port} --max-model-len {context_length}
       --tensor-parallel-size 2 --gpu-memory-utilization 0.90 --max-num-seqs 64
-      --enable-prefix-caching
+      --enable-prefix-caching --disable-custom-all-reduce

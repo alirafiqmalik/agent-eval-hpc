@@ -1,4 +1,6 @@
 # Two L40S with tensor parallelism: one L40S leaves room for only ~12 live 3k-token requests.
+# TP2 on PCIe L40S hung after warmup on some nodes (2026-11-27); NCCL P2P and the
+# custom all-reduce are disabled for every tensor-parallel run.
 agent:
   model: Qwen/Qwen3-14B
 job:
@@ -19,7 +21,7 @@ runner:
     allocated_memory_mb: 131072
   model_server:
     command: >-
-      vllm serve {model} --revision 40c069824f4251a91eefaf281ebe4c544efd3e18
+      env NCCL_P2P_DISABLE=1 vllm serve {model} --revision 40c069824f4251a91eefaf281ebe4c544efd3e18
       --port {port} --max-model-len {context_length} --dtype bfloat16
       --tensor-parallel-size 2 --gpu-memory-utilization 0.85 --max-num-seqs 64
-      --enable-prefix-caching --enable-prompt-tokens-details --reasoning-parser qwen3 --generation-config vllm
+      --enable-prefix-caching --enable-prompt-tokens-details --reasoning-parser qwen3 --generation-config vllm --disable-custom-all-reduce
