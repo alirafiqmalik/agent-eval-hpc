@@ -81,11 +81,17 @@ def parse_verdict(text: str) -> str | None:
     return match[1].upper() if match else None
 
 
+SCORE_FIELD = re.compile(r'^\s*\{\s*"score"\s*:\s*(\d+(?:\.\d+)?)\s*[,}]')
+
+
 def parse_score(text: str) -> float | None:
     try:
         score = json.loads(unfence(text))
     except ValueError:
-        return None
+        # Reasoning text can hold invalid JSON escapes such as LaTeX "\mu"; the
+        # leading score field is still unambiguous.
+        match = SCORE_FIELD.match(unfence(text))
+        score = float(match[1]) if match else None
     if isinstance(score, dict):
         score = score.get("score")
     return float(score) if type(score) in (int, float) and 0 <= score <= 5 else None

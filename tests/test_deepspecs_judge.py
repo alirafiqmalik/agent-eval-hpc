@@ -93,6 +93,10 @@ def test_harbor_judge(tmp_path, monkeypatch, judge_endpoint, settings):
     assert parse_verdict("Judgment: Answer A or Answer B") is None
     assert parse_score('{"score": 6}') is None
     assert parse_score("0") == 0
+    # A LaTeX escape in the reasoning makes the JSON invalid; the score field still counts.
+    assert parse_score('{\n  "score": 3,\n  "grading_reasoning": "uses $\\mu_{ref}$"\n}') == 3
+    assert parse_score('{"score": 7, "grading_reasoning": "$\\mu$"}') is None
+    assert parse_score('{"grading_reasoning": "$\\mu$", "score": 3}') is None
     assert len(judge_endpoint) == 4
     kinds = (
         "judge:pair:c01:c02:ab",
