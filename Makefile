@@ -8,9 +8,15 @@ EXPERIMENT_DIR := $(patsubst %/,%,$(dir $(EXPERIMENT)))
 RUN_ID ?=
 WALLTIME_SECONDS ?=
 RUNNER ?= unityhpc
-RUNNER_DIR := $(if $(filter modal,$(RUNNER)),modalcloud,$(RUNNER))
-RUNNER_CONFIG ?= src/runners/$(RUNNER_DIR)/connections/config.yaml
-RUNNER_ARGS = --runner "$(RUNNER)" --runner-config "$(RUNNER_CONFIG)"
+RUNNER_CONFIG ?=
+VARIANT ?=
+SHARD ?=
+NO_UNPACK ?=
+TASK_LIST ?=
+
+SELECTION_ARGS = $(if $(VARIANT),--variant "$(VARIANT)") $(if $(SHARD),--shard "$(SHARD)") $(if $(TASK_LIST),--task-list "$(TASK_LIST)")
+UNPACK_ARG = $(if $(filter 1,$(NO_UNPACK)),--no-unpack)
+RUNNER_ARGS = --runner "$(RUNNER)" $(if $(RUNNER_CONFIG),--runner-config "$(RUNNER_CONFIG)")
 
 EVAL = $(UV) run --locked agentic-eval
 
@@ -31,6 +37,7 @@ help:
 	  '' \
 	  'Set EXPERIMENT to another job.yaml. Set a new RUN_ID for each submission.' \
 	  'Set RUNNER_CONFIG to select a Unity connection.' \
+	  'Set NO_UNPACK=1 with fetch or collect to keep the fetched archive.' \
 	  'Modal: RUNNER=modal EXPERIMENT=experiments/modal-starter-experiment/job.yaml (run modal token new once).' \
 	  'Unity setup: copy src/runners/unityhpc/connections/local.example.yaml to local.yaml and set your values.'
 
@@ -43,25 +50,25 @@ check:
 	$(UV) run --locked ruff format --check .
 
 validate:
-	$(EVAL) validate "$(EXPERIMENT)"
+	$(EVAL) validate "$(EXPERIMENT)" $(SELECTION_ARGS)
 
 run: require-run
-	$(EVAL) run "$(EXPERIMENT)" --run-id "$(RUN_ID)"
+	$(EVAL) run "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(SELECTION_ARGS)
 
 require-run:
 	@test -n "$(RUN_ID)" || { printf '%s\n' 'Set RUN_ID to a new run identity, for example RUN_ID=starter-001.' >&2; exit 2; }
 
 submit: require-run
-	$(EVAL) submit "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARGS) $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
+	$(EVAL) submit "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARGS) $(SELECTION_ARGS) $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
 
 status: require-run
 	$(EVAL) status --run-id "$(RUN_ID)" $(RUNNER_ARGS)
 
 fetch: require-run
-	$(EVAL) fetch --run-id "$(RUN_ID)" $(RUNNER_ARGS) --output "$(EXPERIMENT_DIR)/output/$(RUN_ID)"
+	$(EVAL) fetch $(UNPACK_ARG) --run-id "$(RUN_ID)" $(RUNNER_ARGS) $(SELECTION_ARGS) --output "$(EXPERIMENT_DIR)/output/$(RUN_ID)"
 
 evaluate: require-run
-	./scripts/run_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARGS) $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
+	./scripts/run_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARGS) $(SELECTION_ARGS) $(if $(WALLTIME_SECONDS),--walltime-seconds "$(WALLTIME_SECONDS)")
 
 collect: require-run
-	./scripts/collect_unity_eval.sh "$(EXPERIMENT)" --run-id "$(RUN_ID)" $(RUNNER_ARGS)
+	./scripts/collect_unity_eval.sh "$(EXPERIMENT)" $(UNPACK_ARG) --run-id "$(RUN_ID)" $(RUNNER_ARGS) $(SELECTION_ARGS)

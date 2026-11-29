@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from agentic_eval.cli import build_request
 from agentic_eval.jobs import validate_experiment
 from agentic_eval.launch import harbor_command
 from runners.budget import Budget
@@ -91,7 +90,7 @@ def test_registry_loads_the_modal_runner():
 
 def test_request_uses_the_experiment_model_server_gpu(tmp_path):
     runner, _ = _runner(tmp_path)
-    request = build_request(runner, ROOT, JOB, "modal-001", CONFIG, None)
+    request = runner.request_for(ROOT, JOB, "modal-001")
     assert request.argv == (
         "python",
         "src/runners/modalcloud/jobs/task.py",
@@ -298,3 +297,27 @@ def test_server_command_keeps_json_flag_values():
     assert "--port 8000" in command and "--max-model-len 32768" in command
     assert "'{\"enable_thinking\": false}'" in command
     assert "{model}" not in command
+
+
+def test_cli_plans_modal_and_rejects_unity_task_selection(capsys):
+    from agentic_eval.cli import main
+
+    args = ["plan", str(JOB), "--run-id", "modal-plan", "--runner", "modal"]
+    assert main(args) == 0
+    assert "'function': 'orchestrate'" in capsys.readouterr().out
+    assert main([*args, "--shard", "0/2"]) == 2
+    assert "does not support" in capsys.readouterr().err
+
+
+def test_submit_receipt_records_the_modal_runner(tmp_path):
+    from agentic_eval.unity import SUBMIT_ARGS, submission_for
+
+    submission = submission_for(ROOT, "modal-receipt", job=JOB, runner="modal")
+    assert submission.arguments["runner"] == "modal"
+    assert submission.arguments["runner_config"] == CONFIG.relative_to(ROOT).as_posix()
+    receipt = tmp_path / SUBMIT_ARGS
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps(submission.arguments))
+    with pytest.raises(ValueError, match="runner conflicts"):
+        submission_for(ROOT, "modal-receipt", output=tmp_path, runner="unityhpc")
+    assert submission_for(ROOT, "modal-receipt", output=tmp_path, runner="modal").request.id

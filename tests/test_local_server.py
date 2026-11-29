@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from agentic_eval.launch import unpack_run
 from runners.unityhpc.jobs import remote_server
 from runners.unityhpc.jobs.local_server import attest_endpoint, select_port, wait_ready
 from runners.unityhpc.jobs.remote_server import wait_endpoint
@@ -225,7 +226,14 @@ def test_allocation_entrypoint_attests_endpoint_and_aborts_on_server_loss(tmp_pa
     experiment = tmp_path / "experiment"
     runtime = tmp_path / "runtime"
     output = tmp_path / "output"
-    for directory in (experiment / "agent", experiment / "sandbox", runtime / ".venv/bin", output):
+    scratch = tmp_path / "scratch"
+    for directory in (
+        experiment / "agent",
+        experiment / "sandbox",
+        runtime / ".venv/bin",
+        output,
+        scratch,
+    ):
         directory.mkdir(parents=True)
     definition = experiment / "sandbox/sandbox.def"
     definition.write_text("Bootstrap: localimage\nFrom: unused-test-image\n")
@@ -258,6 +266,9 @@ def test_allocation_entrypoint_attests_endpoint_and_aborts_on_server_loss(tmp_pa
         "from http.server import BaseHTTPRequestHandler,HTTPServer\n"
         "class Handler(BaseHTTPRequestHandler):\n"
         " def do_GET(self):\n"
+        "  if self.path=='/metrics':\n"
+        "   self.send_response(200);self.end_headers();\n"
+        "   self.wfile.write(b'vllm:prompt_tokens_total 0\\n');return\n"
         "  if self.headers.get('Authorization')!='Bearer '+os.environ['VLLM_API_KEY']:\n"
         "   self.send_response(401);self.end_headers();return\n"
         "  self.send_response(200);self.end_headers()\n"
@@ -287,7 +298,12 @@ def test_allocation_entrypoint_attests_endpoint_and_aborts_on_server_loss(tmp_pa
     script = Path(__file__).resolve().parents[1] / "src/runners/unityhpc/jobs/task.sh"
     result = subprocess.run(
         ["bash", str(script), str(experiment / "job.yaml")],
-        env={**os.environ, "HPC_OUTPUT_DIR": str(output), "EVAL_RUNTIME_ROOT": str(runtime)},
+        env={
+            **os.environ,
+            "HPC_OUTPUT_DIR": str(output),
+            "EVAL_RUNTIME_ROOT": str(runtime),
+            "TMPDIR": str(scratch),
+        },
         capture_output=True,
         text=True,
         timeout=25,
@@ -299,4 +315,13 @@ def test_allocation_entrypoint_attests_endpoint_and_aborts_on_server_loss(tmp_pa
     receipt = json.loads((output / "results/model-endpoint.json").read_text())
     assert receipt["ready"] and receipt["authenticated"]
     assert bool(receipt.get("error")) == server_dies
-    assert (output / "harbor-jobs.tar.gz").is_file()
+    fetched = tmp_path / "fetched"
+    fetched.mkdir()
+    (fetched / "harbor-jobs.tar.gz").write_bytes((output / "harbor-jobs.tar.gz").read_bytes())
+    unpack_run(fetched)
+    assert (fetched / "logs/model-server.log").is_file()
+    metrics = fetched / "logs/vllm-metrics"
+    assert (metrics / "start.prom").read_text() == "vllm:prompt_tokens_total 0\n"
+    assert (metrics / "end.prom").is_file() != server_dies
+    assert not list(metrics.glob("*.tmp"))
+    assert json.loads((fetched / "results/model-endpoint.json").read_text()) == receipt

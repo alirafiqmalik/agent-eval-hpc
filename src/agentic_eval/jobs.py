@@ -1,13 +1,32 @@
-"""Check a Harbor job file against the tasks in this repository."""
+"""Resolve a Harbor run and check its selected local tasks."""
 
 from __future__ import annotations
 
+import argparse
+import copy
+import json
+import os
+import re
+from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
 
 import yaml
-from harbor.models.job.config import JobConfig
+from harbor.models.job.config import DatasetConfig, JobConfig
 
 TASK_PARTS = ("instruction.md", "task.toml", "environment", "tests")
+CONFIG_ENV = {
+    "job": "EVAL_JOB_CONFIG",
+    "agent": "EVAL_AGENT_CONFIG",
+    "runner": "EVAL_RUNNER_CONFIG",
+}
+# Registry name to each runner's default connection profile.
+DEFAULT_CONNECTIONS = {
+    "unityhpc": Path("src/runners/unityhpc/connections/config.yaml"),
+    "modal": Path("src/runners/modalcloud/connections/config.yaml"),
+}
+DEFAULT_CONNECTION = DEFAULT_CONNECTIONS["unityhpc"]
+BASE_DATASETS = "_eval_inherit_datasets"
 
 
 def repository_root(start: Path) -> Path:
@@ -17,15 +36,205 @@ def repository_root(start: Path) -> Path:
     raise ValueError("job file is outside the repository")
 
 
+def _mapping(data, label: str) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} must be a mapping")
+    return data
+
+
+def _read(path: Path) -> dict:
+    return _mapping(yaml.safe_load(path.read_text()), str(path))
+
+
+def _merge(base: dict, overlay: dict) -> dict:
+    merged = base.copy()
+    for key, value in overlay.items():
+        previous = merged.get(key)
+        merged[key] = (
+            _merge(previous, value)
+            if isinstance(previous, dict) and isinstance(value, dict)
+            else value
+        )
+    return merged
+
+
+def _repo_relative(root: Path, path: Path) -> Path:
+    try:
+        return (root / path).resolve().relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"path must be inside the repository: {path}") from exc
+
+
+def _shard(value: str | None) -> slice:
+    if value is None:
+        return slice(None)
+    if match := re.fullmatch(r"([0-9]+)/([0-9]+)", value):
+        index, total = map(int, match.groups())
+        if index < total:
+            return slice(index, None, total)
+    raise ValueError("shard must be I/N with 0 <= I < N")
+
+
+def add_selection_args(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--variant", type=Path)
+    command.add_argument("--shard")
+    command.add_argument("--task-list", type=Path)
+
+
+@dataclass(frozen=True)
+class EffectiveRun:
+    root: Path
+    path: Path
+    job: dict
+    agent: dict
+    runner: dict
+    connection: Path
+    shard: str | None
+    task_list: Path | None
+    task_names: frozenset[str] | None
+    environment: dict[str, str]
+
+    @classmethod
+    def load(
+        cls,
+        path: Path,
+        *,
+        variant: Path | None = None,
+        runner_config: Path | None = None,
+        shard: str | None = None,
+        task_list: Path | None = None,
+        runner_name: str = "unityhpc",
+    ) -> EffectiveRun:
+        path = path.resolve()
+        root = repository_root(path)
+        experiment = path.parent
+        overlay = _read(variant) if variant is not None else {}
+        if unknown := overlay.keys() - {*CONFIG_ENV, "connection"}:
+            raise ValueError(f"unknown variant sections: {sorted(unknown)}")
+        connection = DEFAULT_CONNECTIONS[runner_name]
+        if runner_config is not None:
+            connection = runner_config
+        elif "connection" in overlay:
+            value = overlay["connection"]
+            if not isinstance(value, str) or not value or Path(value).is_absolute():
+                raise ValueError("variant connection must be a repository-relative path")
+            connection = _repo_relative(root, Path(value))
+
+        configs = {}
+        env = {}
+        for section, config_path in (
+            ("job", path),
+            ("agent", experiment / "agent/agent-config.yaml"),
+            ("runner", experiment / "runner.yaml"),
+        ):
+            base = _read(config_path) if section == "job" or config_path.is_file() else {}
+            variable = CONFIG_ENV[section]
+            config = base
+            if raw := os.environ.get(variable):
+                config = _mapping(json.loads(raw), variable)
+                if section == "job" and config.pop(BASE_DATASETS, False):
+                    config["datasets"] = base["datasets"]
+                env[variable] = raw
+            if variant is not None:
+                changes = _mapping(overlay.get(section, {}), f"variant {section}")
+                config = _merge(config, changes)
+                payload = config.copy()
+                if section == "job" and any(
+                    isinstance(dataset, dict) and dataset.get("task_names")
+                    for dataset in config.get("datasets") or []
+                ):
+                    if config["datasets"] != base.get("datasets"):
+                        raise ValueError("use --task-list instead of inline variant task_names")
+                    del payload["datasets"]
+                    payload[BASE_DATASETS] = True
+                env[variable] = json.dumps(payload)
+            configs[section] = config
+
+        if shard is None:
+            shard = os.environ.get("EVAL_SHARD")
+        _shard(shard)
+        if shard is not None:
+            env["EVAL_SHARD"] = shard
+        if task_list is None and (raw_list := os.environ.get("EVAL_TASK_LIST")):
+            task_list = Path(raw_list)
+        task_names = None
+        if task_list is not None:
+            task_list = _repo_relative(root, task_list)
+            task_names = frozenset(
+                line.strip() for line in (root / task_list).read_text().splitlines() if line.strip()
+            )
+            env["EVAL_TASK_LIST"] = task_list.as_posix()
+        return cls(
+            root,
+            path,
+            configs["job"],
+            configs["agent"],
+            configs["runner"],
+            (root / connection).resolve(),
+            shard,
+            task_list,
+            task_names,
+            env,
+        )
+
+    @property
+    def has_selection(self) -> bool:
+        return self.shard is not None or self.task_list is not None
+
+    def dataset_tasks(self, dataset: DatasetConfig) -> list[Path]:
+        base = self.root / dataset.path
+        if not base.is_dir():
+            raise ValueError(f"dataset path does not exist: {base}")
+        patterns = dataset.task_names or []
+        if any(Path(name).name != name or name in (".", "..") for name in patterns):
+            raise ValueError("invalid task name in dataset task_names")
+        tasks = sorted(child for child in base.iterdir() if (child / "task.toml").is_file())
+        if patterns:
+            exact = set(patterns)
+            globs = [pattern for pattern in patterns if any(c in pattern for c in "*?[")]
+            tasks = [
+                task
+                for task in tasks
+                if task.name in exact or any(fnmatch(task.name, pattern) for pattern in globs)
+            ]
+            if not tasks:
+                raise ValueError(f"dataset task_names matched no tasks: {base}")
+        if dataset.exclude_task_names:
+            tasks = [
+                task
+                for task in tasks
+                if not any(fnmatch(task.name, pattern) for pattern in dataset.exclude_task_names)
+            ]
+        tasks = tasks[: dataset.n_tasks]
+        if not tasks and not self.has_selection:
+            raise ValueError(f"dataset contains no tasks: {base}")
+        if self.task_names is not None:
+            tasks = [task for task in tasks if task.name in self.task_names]
+        return tasks[_shard(self.shard)]
+
+    def validated_job(self) -> JobConfig:
+        job = JobConfig.model_validate(copy.deepcopy(self.job))
+        if not job.datasets and not job.tasks:
+            raise ValueError("job config names no datasets or tasks")
+        if self.has_selection and (job.tasks or any(not d.is_local() for d in job.datasets)):
+            raise ValueError("shard and task list require a job with only local datasets")
+        selected = False
+        for dataset in job.datasets:
+            if dataset.is_local():
+                tasks = self.dataset_tasks(dataset)
+                selected |= bool(tasks)
+                for task in tasks:
+                    _require_task(task)
+        if self.has_selection and not selected:
+            raise ValueError("task selection is empty across all datasets")
+        for task in job.tasks:
+            if task.path is not None and task.git_url is None:
+                _require_task(self.root / task.path)
+        return job
+
+
 def load_job(path: Path) -> JobConfig:
-    data = yaml.safe_load(path.read_text())
-    if type(data) is not dict:
-        raise ValueError("job config must be a mapping")
-    return JobConfig.model_validate(data)
-
-
-def _task_dir(root: Path, path: Path) -> Path:
-    return path if path.is_absolute() else root / path
+    return JobConfig.model_validate(_read(path))
 
 
 def _require_task(path: Path) -> None:
@@ -48,9 +257,9 @@ EXPERIMENT_FILES = (
 SANDBOX_RECIPES = ("sandbox.def", "Dockerfile")
 
 
-def validate_experiment(path: Path) -> JobConfig:
+def validate_experiment(path: Path, *, run: EffectiveRun | None = None) -> JobConfig:
     """Load the Harbor job and require the experiment files around it."""
-    job = validate_job(path)
+    job = validate_job(path, run=run)
     experiment = path.resolve().parent
     missing = [name for name in EXPERIMENT_FILES if not (experiment / name).is_file()]
     # Apptainer backends build sandbox.def; Docker-image backends such as Modal build a Dockerfile.
@@ -61,30 +270,6 @@ def validate_experiment(path: Path) -> JobConfig:
     return job
 
 
-def validate_job(path: Path) -> JobConfig:
-    """Load the job and require every named local task to be present."""
-    root = repository_root(path.resolve())
-    job = load_job(path)
-    if not job.datasets and not job.tasks:
-        raise ValueError("job config names no datasets or tasks")
-    for dataset in job.datasets:
-        if dataset.path is None:
-            continue
-        base = _task_dir(root, dataset.path)
-        if not base.is_dir():
-            raise ValueError(f"dataset path does not exist: {base}")
-        if dataset.task_names:
-            names = dataset.task_names
-        else:
-            names = sorted(
-                child.name for child in base.iterdir() if (child / "task.toml").is_file()
-            )
-        if not names:
-            raise ValueError(f"dataset contains no tasks: {base}")
-        for name in names:
-            _require_task(base / name)
-    for task in job.tasks:
-        if task.path is None:
-            continue
-        _require_task(_task_dir(root, task.path))
-    return job
+def validate_job(path: Path, *, run: EffectiveRun | None = None) -> JobConfig:
+    """Load the job and require every selected local task to be present."""
+    return (run or EffectiveRun.load(path)).validated_job()

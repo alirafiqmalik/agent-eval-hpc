@@ -1,0 +1,17 @@
+job_name: telecom-qa-basicrag-smoke
+n_attempts: 1
+n_concurrent_trials: 48
+environment:
+  type: singularity
+agents:
+  - import_path: telco_rag.agent:ClosedBookAgent
+    model_name: Qwen/Qwen3-4B
+  - import_path: telco_rag.agent:BasicRagAgent
+    model_name: Qwen/Qwen3-4B
+  - import_path: telco_rag.agent:TelcoRagAgent
+    model_name: Qwen/Qwen3-4B
+datasets:
+  - path: experiments/private/telecom-qa/tasks/teleqna
+    task_names: [teleqna-00000, teleqna-00001, teleqna-00002, teleqna-00003, teleqna-00004, teleqna-00005]
+  - path: experiments/private/telecom-qa/tasks/deepspecs
+    task_names: [deepspecs-000, deepspecs-001, deepspecs-002]

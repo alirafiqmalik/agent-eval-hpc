@@ -1,0 +1,10 @@
+job_name: telecom-qa-basicrag-oracle
+n_attempts: 1
+n_concurrent_trials: 48
+environment:
+  type: singularity
+agents:
+  - name: oracle
+datasets:
+  - path: experiments/private/telecom-qa/tasks/teleqna
+  - path: experiments/private/telecom-qa/tasks/deepspecs

@@ -51,8 +51,18 @@ def test_run_submits_then_collects_same_campaign(tmp_path, monkeypatch):
 
     runner = Runner()
     monkeypatch.setattr(unity_eval, "load_runner", lambda root, name, config: runner)
-    monkeypatch.setattr(unity_eval, "validate_experiment", lambda job: None)
-    monkeypatch.setattr(unity_eval, "request_for", lambda *args: "request")
+    from types import SimpleNamespace
+
+    receipt = tmp_path / "submit-args.json"
+    submission = SimpleNamespace(
+        run=SimpleNamespace(connection=tmp_path / "connection.yaml"),
+        request="request",
+        receipt=receipt,
+        record=lambda: calls.append(("record", "example")),
+    )
+    monkeypatch.setattr(unity_eval, "repository_root", lambda job: tmp_path)
+    monkeypatch.setattr(unity_eval, "validate_experiment", lambda job, **kwargs: None)
+    monkeypatch.setattr(unity_eval, "submission_for", lambda *args, **kwargs: submission)
     monkeypatch.setattr(
         unity_eval,
         "wait_for_terminal",
@@ -61,7 +71,7 @@ def test_run_submits_then_collects_same_campaign(tmp_path, monkeypatch):
     monkeypatch.setattr(
         unity_eval,
         "collect",
-        lambda actual, job, run_id, output, campaign: calls.append(("collect", run_id)),
+        lambda actual, job, run_id, output, campaign, **kwargs: calls.append(("collect", run_id)),
     )
 
     assert (
@@ -77,7 +87,12 @@ def test_run_submits_then_collects_same_campaign(tmp_path, monkeypatch):
         )
         == 0
     )
-    assert calls == [("submit", "request"), ("wait", "example"), ("collect", "example")]
+    assert calls == [
+        ("record", "example"),
+        ("submit", "request"),
+        ("wait", "example"),
+        ("collect", "example"),
+    ]
 
 
 def test_wait_recovers_from_temporary_controller_failure(monkeypatch):
@@ -113,3 +128,53 @@ def test_submit_retries_uncertain_response_with_same_request(monkeypatch):
     request = Request()
     unity_eval.submit_with_retries(runner, request)
     assert runner.requests == [request, request]
+
+
+@pytest.mark.parametrize("entry_point", ["fetch", "collect"])
+def test_archive_only_download_writes_manifest(tmp_path, monkeypatch, entry_point):
+    from types import SimpleNamespace
+
+    from agentic_eval import cli
+
+    campaign = {"state": "completed", "tasks": [{"state": "completed", "job_id": "1"}]}
+
+    class Runner:
+        def status(self, run_id):
+            return campaign
+
+        def fetch(self, run_id, output):
+            archive = output / "evaluation/harbor-jobs.tar.gz"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"archive fixture")
+            hardware = archive.parent / ".controller/hardware-1.json"
+            hardware.parent.mkdir()
+            hardware.write_text('{"verified": true}')
+            return [{"path": archive.name, "verified_path": str(archive)}]
+
+    entry = cli if entry_point == "fetch" else unity_eval
+    monkeypatch.setattr(unity_eval, "repository_root", lambda job: tmp_path)
+    monkeypatch.setattr(entry, "load_runner", lambda *args: Runner())
+    monkeypatch.setattr(
+        entry,
+        "submission_for",
+        lambda *args, **kwargs: SimpleNamespace(
+            run=SimpleNamespace(connection=None), receipt=tmp_path / "missing-receipt"
+        ),
+    )
+    job = tmp_path / "job.yaml"
+    output = tmp_path / "out"
+    job_args = ["--job", str(job)] if entry_point == "fetch" else [str(job)]
+    assert (
+        entry.main(
+            [entry_point, *job_args, "--run-id", "fixture", "--output", str(output), "--no-unpack"]
+        )
+        == 0
+    )
+    manifest = json.loads((output / "results/evaluation-manifest.json").read_text())
+    assert manifest["unpacked"] is False
+    assert manifest["complete"] is None
+    assert manifest["hardware_verified"] is True
+    assert manifest["artifacts"][0]["path"] == "harbor-jobs.tar.gz"
+    assert (output / "evaluation/harbor-jobs.tar.gz").is_file()
+    assert not (output / "logs").exists()
+    assert not (output / "results/summary.json").exists()

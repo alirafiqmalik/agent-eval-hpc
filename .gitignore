@@ -22,3 +22,4 @@ node_modules/
 .cursor
 .agent
 .claude
+experiments/private/

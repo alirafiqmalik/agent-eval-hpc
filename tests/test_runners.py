@@ -495,3 +495,57 @@ def test_local_settings_cannot_override_hardware(tmp_path, monkeypatch):
     monkeypatch.setenv("UNITYHPC_LOCAL_CONFIG", str(local))
     with pytest.raises(ValueError, match="gpu_type"):
         load_connection(CONNECTIONS / "config.yaml")
+
+
+def test_repository_gpu_profiles_match_their_allocations(tmp_path, monkeypatch):
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    connections = root / "src/runners/unityhpc/connections"
+    starter = root / "experiments/unityhpc-starter-experiment"
+    specgym = root / "experiments/verus_specgym_reproduce"
+    telecom = root / "experiments/Telecom-QA-basicRAG"
+    pairs = {
+        (telecom / "runner.yaml", "telecom-qa-l40s.yaml"),
+        (starter / "runner.yaml", "config.yaml"),
+        (starter / "runner.yaml", "short.yaml"),
+        (specgym / "runner-early-h100.yaml", "specgym-h100.yaml"),
+    }
+    for matrix in ("acceleration.yaml", "checkpointed.yaml", "single-gpu.yaml"):
+        raw = (specgym / matrix).read_text()
+        profiles = yaml.safe_load(
+            raw.replace("{runtime_root}/models-fast", '"{runtime_root}/models-fast"')
+        )["profiles"]
+        pairs.update((specgym / p["runner"], p["connection"]) for p in profiles.values())
+        pairs.update(
+            (specgym / p["runner"], p["fast_connection"])
+            for p in profiles.values()
+            if "fast_connection" in p
+        )
+    local = tmp_path / "local.yaml"
+    local.write_text(
+        "controller_url: http://127.0.0.1:1\nruntime_root: /work/runtime\n"
+        "server_runtime_root: /work/arm\ndata_root: /work/data\n"
+    )
+    monkeypatch.setenv("UNITYHPC_LOCAL_CONFIG", str(local))
+    assert {profile for _, profile in pairs} == {
+        p.name for p in connections.glob("*.yaml") if not p.name.startswith("local.")
+    }
+    for runner_config, profile in sorted(pairs):
+        hardware = yaml.safe_load(runner_config.read_text())["hardware"]
+        request = ExecutionRequest("probe", tmp_path, ("true",), ("out",), hardware, 60)
+        runner = UnityRunner(connections / profile)
+        declaration = runner.declaration(request)
+        assert declaration["tasks"][0]["env"]["EVAL_DATA_ROOT"] == "/work/data"
+        assert set(declaration["bundle"]["exclude"]) >= {
+            "experiments/private/*/raw",
+            "experiments/private/*/offline",
+            "experiments/private/*/notes",
+        }
+    hardware = yaml.safe_load((starter / "runner.yaml").read_text())["hardware"]
+    runner = UnityRunner(connections / "config.yaml")
+    request = ExecutionRequest(
+        "probe", tmp_path, ("true",), ("out",), {**hardware, "gpu_name": "A1000"}, 60
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        runner.declaration(request)
