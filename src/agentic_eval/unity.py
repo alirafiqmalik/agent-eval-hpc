@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 import yaml
 
 from agentic_eval.jobs import EffectiveRun
+from runners.discovery import load_runner
 from runners.interface import ExecutionRequest
 
 HARDWARE_KEYS = ("id", "gpu_count", "allocated_cpus", "allocated_memory_mb")
@@ -83,6 +84,26 @@ def request_for(
     )
 
 
+def runner_request(
+    root: Path,
+    job_path: Path,
+    run_id: str,
+    runner: str,
+    walltime_seconds: int | None = None,
+    *,
+    run: EffectiveRun,
+) -> ExecutionRequest:
+    """Build the request with the runner's own builder when it has one; Unity's otherwise."""
+    if runner == "unityhpc":
+        return request_for(root, job_path, run_id, walltime_seconds=walltime_seconds, run=run)
+    adapter = load_runner(root, runner, run.connection)
+    if not hasattr(adapter, "request_for"):
+        return request_for(root, job_path, run_id, walltime_seconds=walltime_seconds, run=run)
+    if run.environment:
+        raise ValueError(f"the {runner} runner does not support variants or task selection")
+    return adapter.request_for(root, job_path, run_id, walltime_seconds)
+
+
 SUBMIT_ARGS = Path("results/submit-args.json")
 
 
@@ -123,6 +144,7 @@ def submission_for(
     runner_config: Path | None = None,
     walltime_seconds: int | None = None,
     output: Path | None = None,
+    runner: str = "unityhpc",
 ) -> Submission | None:
     """Recover omitted flags from the original submission, if one was recorded."""
     # Validate before using a run ID as a path or glob component.
@@ -151,6 +173,8 @@ def submission_for(
     }
     if receipt is not None and receipt.is_file():
         saved = json.loads(receipt.read_text())
+        if saved.get("runner", "unityhpc") != runner:
+            raise ValueError(f"runner conflicts with {receipt}")
         for name, value in supplied.items():
             if isinstance(value, Path):
                 path = root / value if name in {"task_list", "runner_config"} else value
@@ -168,9 +192,14 @@ def submission_for(
             raise ValueError("fetch requires --job or a submit receipt for run options")
         return None
     run = EffectiveRun.load(
-        job, variant=variant, shard=shard, task_list=task_list, runner_config=runner_config
+        job,
+        variant=variant,
+        shard=shard,
+        task_list=task_list,
+        runner_config=runner_config,
+        runner_name=runner,
     )
-    request = request_for(root, job, run_id, walltime_seconds=walltime_seconds, run=run)
+    request = runner_request(root, job, run_id, runner, walltime_seconds, run=run)
     arguments = {
         "job": _stored_path(root, run.path),
         "variant": _stored_path(root, variant) if variant is not None else None,
@@ -179,5 +208,7 @@ def submission_for(
         "runner_config": _stored_path(root, run.connection),
         "walltime_seconds": request.walltime_seconds,
     }
+    if runner != "unityhpc":
+        arguments["runner"] = runner
     assert receipt is not None
     return Submission(run, request, receipt, arguments)

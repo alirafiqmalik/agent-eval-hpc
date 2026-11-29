@@ -1,4 +1,4 @@
-"""Run a Harbor job locally, or submit the same file to Unity."""
+"""Run a Harbor job locally, or submit the same file to Unity or Modal."""
 
 from __future__ import annotations
 
@@ -8,30 +8,48 @@ from pathlib import Path
 
 from agentic_eval.analysis.report import add_report_parser, run_report
 from agentic_eval.jobs import (
-    DEFAULT_CONNECTION,
+    DEFAULT_CONNECTIONS,
     EffectiveRun,
     add_selection_args,
     validate_experiment,
 )
 from agentic_eval.launch import run_job, unpack_run, write_evaluation_manifest
-from agentic_eval.unity import request_for, submission_for, validate_runner
+from agentic_eval.unity import runner_request, submission_for, validate_runner
 from runners.discovery import load_runner
+from runners.modalcloud.adapter import load_runner_yaml
 
 
 def _runner(root: Path, args):
-    return load_runner(root, args.runner, args.runner_config or root / DEFAULT_CONNECTION)
+    config = args.runner_config or root / DEFAULT_CONNECTIONS[args.runner]
+    return load_runner(root, args.runner, config)
+
+
+def _validate_runner(run: EffectiveRun, runner: str | None) -> None:
+    """Check runner.yaml for the chosen runner, or the one its model server names."""
+    server = run.runner.get("model_server")
+    mode = server.get("mode") if isinstance(server, dict) else None
+    if runner == "modal" or (runner is None and mode == "modal"):
+        load_runner_yaml(run.path.parent)
+    else:
+        validate_runner(run.runner)
 
 
 def _add_runner_args(command: argparse.ArgumentParser, *, job: bool) -> None:
     if job:
         command.add_argument("job", type=Path)
     command.add_argument("--run-id", required=True)
-    command.add_argument("--runner", default="unityhpc")
-    command.add_argument("--runner-config", type=Path)
+    command.add_argument("--runner", default="unityhpc", choices=sorted(DEFAULT_CONNECTIONS))
+    command.add_argument(
+        "--runner-config",
+        type=Path,
+        help="connection profile (default: the runner's connections/config.yaml)",
+    )
 
 
 def parser() -> argparse.ArgumentParser:
-    commands = argparse.ArgumentParser(description="Run Harbor jobs locally or on Unity HPC")
+    commands = argparse.ArgumentParser(
+        description="Run Harbor jobs locally, on Unity HPC, or Modal"
+    )
     actions = commands.add_subparsers(dest="command", required=True)
     validate = actions.add_parser("validate", help="check a Harbor job file and its tasks")
     validate.add_argument("job", type=Path)
@@ -75,9 +93,12 @@ def main(argv: list[str] | None = None) -> int:
         selection = dict(variant=args.variant, shard=args.shard, task_list=args.task_list)
         if args.command in {"validate", "run", "plan"}:
             run = EffectiveRun.load(
-                args.job, runner_config=getattr(args, "runner_config", None), **selection
+                args.job,
+                runner_config=getattr(args, "runner_config", None),
+                runner_name=getattr(args, "runner", "unityhpc"),
+                **selection,
             )
-            validate_runner(run.runner)
+            _validate_runner(run, getattr(args, "runner", None))
             if args.command == "validate":
                 validate_experiment(args.job, run=run)
                 print(f"valid {args.job}")
@@ -86,8 +107,8 @@ def main(argv: list[str] | None = None) -> int:
                 logs = run.path.parent / "output" / args.run_id / "logs"
                 return run_job(args.job, logs, args.base_url, run=run)
             runner = load_runner(root, args.runner, run.connection)
-            request = request_for(
-                root, args.job, args.run_id, walltime_seconds=args.walltime_seconds, run=run
+            request = runner_request(
+                root, args.job, args.run_id, args.runner, args.walltime_seconds, run=run
             )
             print(runner.plan(request))
             return 0
@@ -98,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             runner_config=args.runner_config,
             walltime_seconds=args.walltime_seconds,
             output=getattr(args, "output", None),
+            runner=args.runner,
             **selection,
         )
         runner = (
