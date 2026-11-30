@@ -1,6 +1,7 @@
 """Build a private DeepSpecs judge round from collected Harbor trials."""
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -36,7 +37,7 @@ kind = "judge"
 """
 
 
-def collect(run_dirs, new_conditions=(), *, full_round=False):
+def collect(run_dirs, new_conditions=(), *, full_round=False, snapshot_sha256=None):
     answers = defaultdict(dict)
     duplicates = Counter()
     models = set()
@@ -63,6 +64,10 @@ def collect(run_dirs, new_conditions=(), *, full_round=False):
             if not isinstance(text, str) or not text.strip():
                 continue
             item = details["id"]
+            if snapshot_sha256 is not None:
+                trace = json.loads(files.get("agent/rag_trace.json", b"{}"))
+                if trace.get("snapshot_sha256") != snapshot_sha256:
+                    raise ValueError(f"{run}: {item} {system} used a different evidence snapshot")
             if system in answers[item]:
                 # Reruns repeat a whole task; the first answer in run order wins, as in
                 # `agentic-eval report --dedupe`.
@@ -120,6 +125,9 @@ def write_task(directory, row, answers, scheduled, anchor, point_systems):
         comparisons=pairs,
         pointwise=pointwise,
     )
+    if "rubric" in row:
+        public["rubric"] = row["rubric"]
+        expected["rubric_sha256"] = row["rubric_sha256"]
     oracle = {
         "pairs": [
             dict(a=a, b=b, order=order, verdict=verdict, raw_excerpt="")
@@ -128,6 +136,8 @@ def write_task(directory, row, answers, scheduled, anchor, point_systems):
         ],
         "pointwise": [dict(label=label, score=5) for label in pointwise],
     }
+    if "rubric_sha256" in expected:
+        oracle["rubric_sha256"] = expected["rubric_sha256"]
     payload = json.dumps(public, ensure_ascii=False).replace("`", r"\u0060")
     files = {
         "instruction.md": f"```json\n{payload}\n```\n",
@@ -151,6 +161,30 @@ def write_task(directory, row, answers, scheduled, anchor, point_systems):
     return len(pairs)
 
 
+def load_rubrics(path, rows, eligible):
+    import sys
+
+    if str(HERE.parent) not in sys.path:
+        sys.path.insert(0, str(HERE.parent))
+    from telco_rag.judge import rubric_criteria, rubric_key, rubric_sha256
+
+    rubrics = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        record = json.loads(line)
+        item = record["id"]
+        if item not in rows or item in rubrics:
+            raise ValueError(f"Unknown or duplicate rubric item {item}")
+        row = rows[item]
+        if record["question_reference_sha256"] != rubric_key(row["question"], row["reference"]):
+            raise ValueError(f"Rubric question/reference mismatch for {item}")
+        rubric = record["rubric"]
+        rubric_criteria(rubric)
+        rubrics[item] = {"rubric": rubric, "rubric_sha256": rubric_sha256(rubric)}
+    if missing := sorted(eligible - rubrics.keys()):
+        raise ValueError(f"Missing rubrics for DeepSpecs items {missing}")
+    return rubrics
+
+
 def make_tasks(
     run_dirs,
     private,
@@ -161,6 +195,8 @@ def make_tasks(
     full_round=False,
     repeat_fraction=None,
     repeat_seed=0,
+    rubrics_path=None,
+    snapshot_sha256=None,
 ):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", round_name):
         raise ValueError("Round must be a single directory name")
@@ -173,7 +209,9 @@ def make_tasks(
         raise ValueError("Full and incremental rounds are mutually exclusive")
     if repeat_fraction is not None and not 0 < repeat_fraction <= 1:
         raise ValueError("Repeat fraction must be in (0, 1]")
-    answers, systems, duplicates = collect(run_dirs, new_conditions, full_round=full_round)
+    answers, systems, duplicates = collect(
+        run_dirs, new_conditions, full_round=full_round, snapshot_sha256=snapshot_sha256
+    )
     if new_conditions:
         point_systems = systems
         scheduled = comparisons(point_systems, anchor, incremental=True)
@@ -197,6 +235,10 @@ def make_tasks(
         rows[item] = row
     if unknown := eligible - rows.keys():
         raise ValueError(f"No reference for DeepSpecs items {sorted(unknown)}")
+    if rubrics_path is not None:
+        rubrics = load_rubrics(rubrics_path, rows, eligible)
+        for item in eligible:
+            rows[item].update(rubrics[item])
 
     destination = private / "judge" / round_name
     if destination.exists():
@@ -238,6 +280,10 @@ def make_tasks(
             missing_by_item=missing_items,
             duplicate_answers_ignored=duplicates,
         )
+        if rubrics_path is not None:
+            manifest["rubric_items"] = len(eligible)
+        if snapshot_sha256 is not None:
+            manifest["snapshot_sha256"] = snapshot_sha256
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         if repeat_fraction is not None:
             count = math.ceil(len(eligible) * repeat_fraction)
@@ -255,6 +301,8 @@ def main():
     parser.add_argument("--round", required=True)
     parser.add_argument("--private-dir", default=DEFAULT_PRIVATE, type=Path)
     parser.add_argument("--anchor", help="MODEL:CONDITION")
+    parser.add_argument("--rubrics", type=Path, help="Frozen Appendix A.6 rubrics in JSONL format")
+    parser.add_argument("--snapshot", type=Path, help="Require runs from this evidence manifest")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--new-condition", action="append", default=[], metavar="NAME")
     mode.add_argument(
@@ -281,6 +329,10 @@ def main():
             full_round=args.full_round,
             repeat_fraction=args.repeat_fraction,
             repeat_seed=args.repeat_seed,
+            rubrics_path=args.rubrics,
+            snapshot_sha256=(
+                hashlib.sha256(args.snapshot.read_bytes()).hexdigest() if args.snapshot else None
+            ),
         )
     )
 

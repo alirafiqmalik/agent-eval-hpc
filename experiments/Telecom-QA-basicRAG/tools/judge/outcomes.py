@@ -52,6 +52,8 @@ def export(runs, out):
     failures = Counter(pairwise=0, pointwise=0)
     seen = set()
     systems = set()
+    rubric_protocols = set()
+    scores_by_system = defaultdict(list)
     anchor = None
     for path, details in judged_details(runs):
         if details.get("benchmark") != "deepspecs-judge":
@@ -60,6 +62,7 @@ def export(runs, out):
         if item in seen:
             raise ValueError(f"Multiple judge trials for {item} (at {path})")
         seen.add(item)
+        rubric_protocols.add("rubric_sha256" in details)
         if anchor is not None and details["anchor"] != anchor:
             raise ValueError(f"Mixed judge anchors (at {path})")
         anchor = details["anchor"]
@@ -88,21 +91,27 @@ def export(runs, out):
             key = tuple(sorted((system_a, system_b)))
             positions[key][status] += 1
             consistency[status] += 1
-            matchups[key][winner if system_a == key[0] else REVERSE[winner]] += 1
+            if status != "unparsed":
+                matchups[key][winner if system_a == key[0] else REVERSE[winner]] += 1
 
         for row in details["scores"]:
             score = row["score"]
             if score is None:
                 failures["pointwise"] += 1
             else:
-                points.append(dict(item=item, system=mapping[row["label"]], score=score))
+                system = mapping[row["label"]]
+                points.append(dict(item=item, system=system, score=score))
+                scores_by_system[system].append(score)
 
     if not seen:
         raise ValueError(f"No graded DeepSpecs judge trials under {[str(run) for run in runs]}")
+    if len(rubric_protocols) != 1:
+        raise ValueError("Mixed question-specific rubrics and reference-only scoring")
 
     summary = dict(
         anchor=anchor,
         items=len(seen),
+        pointwise_protocol="question_specific_rubric" if True in rubric_protocols else "reference",
         parse_failures=dict(failures),
         **position_summary(consistency),
         position_by_matchup=[
@@ -114,6 +123,12 @@ def export(runs, out):
                 "vs_anchor": record_rate(matchups, system, anchor),
                 "vs_closed_book": record_rate(
                     matchups, system, f"{system.rsplit('|', 1)[0]}|closed-book"
+                ),
+                "pointwise_count": len(scores_by_system[system]),
+                "pointwise_mean": (
+                    sum(scores_by_system[system]) / len(scores_by_system[system])
+                    if scores_by_system[system]
+                    else None
                 ),
             }
             for system in sorted(systems)

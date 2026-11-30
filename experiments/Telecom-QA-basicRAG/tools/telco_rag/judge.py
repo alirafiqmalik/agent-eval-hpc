@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -68,6 +69,27 @@ POINTWISE_DEVIATION = (
     "Reference-based 0–5 scoring replaces the question-specific Appendix A.6 rubric."
 )
 
+RUBRIC_AUTHOR_PROMPT = """Design a question-specific five-point rubric for the 5G question below.
+Use the reference to identify the required concept, explanation, technical accuracy and coverage.
+Assign positive weights totaling exactly five points. Return JSON only, with total_points
+and a criteria array of objects containing description and points.
+
+Question: {question}
+Reference answer: {reference}"""
+
+RUBRIC_SCORE_PROMPT = """Evaluate this 5G answer against the reference and the supplied rubric.
+
+Question: {question}
+Reference answer: {ground_truth}
+Candidate answer: {predicted_answer}
+
+Rubric (5 points total)
+{criteria}
+
+Award credit criterion by criterion. Deduct for factual errors, contradictions or missing
+details. Return only JSON with a numeric score in [0, 5] and grading_reasoning describing
+the credit awarded for each criterion."""
+
 VERDICT = re.compile(r'^\s*(?:Judgment:\s*)?["\x27]?Answer\s+([AB])["\x27]?\.?\s*$', re.I)
 
 
@@ -95,6 +117,41 @@ def parse_score(text: str) -> float | None:
     if isinstance(score, dict):
         score = score.get("score")
     return float(score) if type(score) in (int, float) and 0 <= score <= 5 else None
+
+
+def rubric_key(question, reference):
+    return hashlib.sha256(
+        json.dumps([question, reference], ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def rubric_sha256(rubric):
+    return hashlib.sha256(
+        json.dumps(rubric, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def rubric_criteria(rubric) -> str:
+    if not isinstance(rubric, dict) or type(rubric.get("total_points")) not in (int, float):
+        raise ValueError("Expected a rubric object with a numeric total_points")
+    criteria = rubric.get("criteria")
+    if rubric["total_points"] != 5 or not isinstance(criteria, list) or not criteria:
+        raise ValueError("Expected a five-point rubric with at least one criterion")
+    weights = []
+    lines = []
+    for criterion in criteria:
+        if not isinstance(criterion, dict):
+            raise ValueError("Expected a rubric criterion object")
+        text, points = criterion.get("description"), criterion.get("points")
+        if not isinstance(text, str) or not text.strip() or type(points) not in (int, float):
+            raise ValueError("Rubric criteria require a description and a numeric weight")
+        if not 0 < points <= 5:
+            raise ValueError("Rubric weights must be positive and at most five")
+        weights.append(points)
+        lines.append(f"- {points:g} points | {text.strip()}")
+    if abs(sum(weights) - 5) > 1e-9:
+        raise ValueError("Rubric weights must total five points")
+    return "\n".join(lines)
 
 
 class PairwiseJudgeAgent(BaseAgent):
@@ -135,6 +192,8 @@ class PairwiseJudgeAgent(BaseAgent):
         item = read_instruction(instruction)
         candidates = {entry["label"]: entry["text"] for entry in item["candidates"]}
         fields = {"question": item["question"], "ground_truth": item["reference"]}
+        rubric = item.get("rubric")
+        criteria = rubric_criteria(rubric) if rubric is not None else None
         limit = asyncio.Semaphore(self.concurrency)
         calls: list[Call] = []
 
@@ -161,7 +220,9 @@ class PairwiseJudgeAgent(BaseAgent):
             return dict(a=a, b=b, order=order, verdict=parse_verdict(raw), raw_excerpt=raw[-500:])
 
         async def point(label):
-            prompt = POINTWISE_PROMPT.format(**fields, predicted_answer=candidates[label])
+            prompt = (POINTWISE_PROMPT if criteria is None else RUBRIC_SCORE_PROMPT).format(
+                **fields, predicted_answer=candidates[label], criteria=criteria
+            )
             raw = await complete(f"judge:pointwise:{label}", prompt)
             return dict(label=label, score=parse_score(raw))
 
@@ -182,7 +243,7 @@ class PairwiseJudgeAgent(BaseAgent):
             await client.http.aclose()
             context.metadata = {
                 "served_model": client.model,
-                "deviations": [POINTWISE_DEVIATION],
+                "deviations": [POINTWISE_DEVIATION] if rubric is None else [],
                 "call_count": len(calls),
             }
             record_usage(context, calls)
@@ -193,5 +254,7 @@ class PairwiseJudgeAgent(BaseAgent):
             "pairs": [task.result() for task in pairs],
             "pointwise": [task.result() for task in points],
         }
+        if rubric is not None:
+            judgments["rubric_sha256"] = rubric_sha256(rubric)
         (self.logs_dir / "judgments.json").write_text(json.dumps(judgments, ensure_ascii=False))
         (self.logs_dir / "answer.json").write_text(json.dumps({"text": "judged"}))

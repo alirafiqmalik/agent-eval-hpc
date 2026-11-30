@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import runpy
@@ -80,6 +81,62 @@ def grader(task, logs):
         ],
         check=True,
     )
+
+
+def test_frozen_rubrics_flow_through_judge_tasks_and_export(tmp_path):
+    private = tmp_path / "private"
+    run, _ = make_synthetic_round(tmp_path, private)
+    rubrics = tmp_path / "rubrics.jsonl"
+    reference_sha = hashlib.sha256(
+        json.dumps(["What link?", "The blue link."]).encode()
+    ).hexdigest()
+    rubrics.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "id": item,
+                    "question_reference_sha256": reference_sha,
+                    "rubric": {
+                        "total_points": 5,
+                        "criteria": [{"description": "Name the blue link", "points": 5}],
+                    },
+                }
+            )
+            + "\n"
+            for item in ITEMS
+        )
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "judge/make_tasks.py"),
+            str(run),
+            "--round",
+            "paper",
+            "--private-dir",
+            str(private),
+            "--full-round",
+            "--rubrics",
+            str(rubrics),
+        ],
+        check=True,
+    )
+    task = private / "judge/paper" / ITEMS[0]
+    payload = json.loads((task / "instruction.md").read_text().splitlines()[1])
+    assert payload["rubric"]["criteria"] == [{"description": "Name the blue link", "points": 5}]
+    judge_run = tmp_path / "judge"
+    logs = judge_run / "logs/job" / ITEMS[0]
+    oracle(task, logs)
+    dump(logs / "result.json", {"task_name": ITEMS[0]})
+    out = tmp_path / "paper-results"
+    subprocess.run(
+        [sys.executable, str(TOOLS / "judge/outcomes.py"), str(judge_run), "--out", str(out)],
+        check=True,
+    )
+    summary = json.loads((out / "judge-summary.json").read_text())
+    assert summary["pointwise_protocol"] == "question_specific_rubric"
+    assert summary["systems"][f"{MODEL}|basic-rag"]["pointwise_mean"] == 5
+    assert len(csv_rows(out / "pairs.csv")) == 6
 
 
 def test_generated_tasks_oracle_outcomes_and_report(tmp_path, monkeypatch):

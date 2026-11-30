@@ -33,7 +33,7 @@ def judge_endpoint(monkeypatch):
                 text = 'Reasoning: Blue matches.\nJudgment: "Answer A"'
             elif "- Answer A: green" in prompt:
                 text = "Reasoning: Blue matches.\nJudgment: Answer B"
-            elif "Predicted Answer: blue" in prompt:
+            elif "Predicted Answer: blue" in prompt or "Candidate answer: blue" in prompt:
                 text = '```json\n{"score": 4.5, "grading_reasoning": "Close."}\n```'
             else:
                 text = "cannot grade"
@@ -123,3 +123,28 @@ def test_harbor_judge(tmp_path, monkeypatch, judge_endpoint, settings):
     trajectory = Trajectory.model_validate_json((logs / "trajectory.json").read_text())
     assert len(trajectory.steps) == 4
     assert all(step.extra["finish_reason"] == "stop" for step in trajectory.steps)
+
+
+def test_judge_uses_frozen_rubric_for_pointwise_scores(tmp_path, monkeypatch, judge_endpoint):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    from telco_rag.judge import PairwiseJudgeAgent, rubric_sha256
+
+    rubric = {"total_points": 5, "criteria": [{"description": "Explain link color", "points": 5}]}
+    item = {
+        "id": "deepspecs-000",
+        "question": "What link?",
+        "reference": "blue",
+        "candidates": [{"label": "c01", "text": "blue"}, {"label": "c02", "text": "green"}],
+        "comparisons": [["c01", "c02"]],
+        "pointwise": ["c01"],
+        "rubric": rubric,
+    }
+    agent = PairwiseJudgeAgent(logs_dir=tmp_path)
+    context = AgentContext()
+    asyncio.run(agent.run(f"```json\n{json.dumps(item)}\n```", None, context))
+    output = json.loads((tmp_path / "judgments.json").read_text())
+    assert output["pointwise"] == [{"label": "c01", "score": 4.5}]
+    assert output["rubric_sha256"] == rubric_sha256(rubric)
+    prompts = [request["messages"][0]["content"] for request in judge_endpoint]
+    assert sum("Explain link color" in prompt for prompt in prompts) == 1
+    assert [pair["verdict"] for pair in output["pairs"]] == ["A", "B"]

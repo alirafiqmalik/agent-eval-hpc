@@ -29,7 +29,12 @@ def grade(judgments, expected):
             seen[slot] += 1
             verdict = row.get("verdict")
             pair_slots[slot] = verdict if seen[slot] == 1 and verdict in ("A", "B") else None
-    for row in entries(judgments, "pointwise"):
+    scored = (
+        entries(judgments, "pointwise")
+        if judgments.get("rubric_sha256") == expected.get("rubric_sha256")
+        else ()
+    )
+    for row in scored:
         label, score = row.get("label"), row.get("score")
         if isinstance(label, str) and label in point_slots:
             seen[label] += 1
