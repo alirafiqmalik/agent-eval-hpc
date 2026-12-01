@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shutil
+import stat
+import tarfile
+import tomllib
 from dataclasses import dataclass, replace
+from fnmatch import fnmatch
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
@@ -14,13 +19,68 @@ import yaml
 from harbor.models.job.config import JobConfig
 
 from agentic_eval.jobs import EffectiveRun
-from runners.discovery import load_runner
+from runners.discovery import load_runner, runner_class
 from runners.interface import ExecutionRequest
 
 HARDWARE_KEYS = ("id", "gpu_count", "allocated_cpus", "allocated_memory_mb")
 GPU_KEYS = ("gpu_name", "gpu_memory_mb")
 # Folders the controller never ships. .cache also holds the staged bundles.
 UNSTAGED = (".git", ".venv", ".cache")
+# A copy of the controller's BASE_EXCLUDES (campaign_contract.py). Keep the two in sync.
+CONTROLLER_EXCLUDES = (
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".env",
+    ".env.*",
+    ".ssh",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "*.pyc",
+    "*.pem",
+    "*.key",
+)
+# The controller rejects a bundle whose files hold more bytes than this.
+MAX_BUNDLE_BYTES = 256 * 1024 * 1024
+# runner.yaml unity_bundle.task_archive ships the selected task folders as this one file.
+TASK_ARCHIVE = "harbor-tasks.tar"
+BUNDLE_SETTINGS = {"task_archive", "dataset_files", "metadata_key"}
+
+
+def bundle_settings(runner: dict) -> tuple[bool, dict[str, list[str]], str]:
+    """Read runner.yaml unity_bundle: task_archive, dataset_files, and metadata_key.
+
+    Turn it on in a new variant runner overlay, or rename a new runner.yaml over the old
+    one. Stages hard-link runner.yaml, so an in-place edit changes earlier stages, and
+    fetch of their in-flight campaigns then fails attestation. With task_archive the node
+    has no task folders under the experiment, so keep it off for experiments whose tools
+    read tasks/, such as verus_specgym_reproduce.
+    """
+    settings = runner.get("unity_bundle")
+    settings = {} if settings is None else settings
+    if type(settings) is not dict or settings.keys() - BUNDLE_SETTINGS:
+        raise ValueError(f"runner.yaml unity_bundle may set only {sorted(BUNDLE_SETTINGS)}")
+    archive = settings.get("task_archive", False)
+    if type(archive) is not bool:
+        raise ValueError("unity_bundle.task_archive must be true or false")
+    files = settings.get("dataset_files", {})
+    if type(files) is not dict or any(
+        type(value) is not str
+        or type(paths) is not list
+        or any(type(path) is not str or not path or Path(path).is_absolute() for path in paths)
+        for value, paths in files.items()
+    ):
+        raise ValueError(
+            "unity_bundle.dataset_files must map metadata values to experiment-relative paths"
+        )
+    key = settings.get("metadata_key", "benchmark")
+    if type(key) is not str or not key:
+        raise ValueError("unity_bundle.metadata_key must be a nonempty string")
+    return archive, files, key
 
 
 def validate_runner(experiment: dict) -> tuple[dict, int]:
@@ -55,6 +115,7 @@ def validate_runner(experiment: dict) -> tuple[dict, int]:
         type(command) is not str or any(token not in command for token in placeholders)
     ):
         raise ValueError("model_server.command must include {model}, {port}, and {context_length}")
+    bundle_settings(experiment)
     return hardware, walltime
 
 
@@ -92,12 +153,15 @@ def request_for(
 def stage_bundle(run: EffectiveRun, job: JobConfig, run_id: str) -> Path:
     """Link the repository into .cache/unity-bundles/<run_id> with only this run's tasks.
 
-    The controller ships every file under the bundle path, up to 256 MiB, and the
-    generated benchmarks hold far more task folders than one run reads. The remote
-    side applies the shard again, so the bundle keeps every task before the shard.
+    The controller ships every file under the bundle path that it does not exclude, up to
+    256 MiB, and the generated benchmarks hold far more task folders than one run reads.
+    The remote side applies the shard again, so the bundle keeps every task before the
+    shard. The controller creates bundle files one by one on the cluster, so runner.yaml
+    unity_bundle.task_archive ships the selected tasks as one tar file instead.
     """
     if Path(run_id).name != run_id or run_id in (".", ".."):
         raise ValueError(f"run id cannot name a folder: {run_id}")
+    archive, dataset_files, metadata_key = bundle_settings(run.runner)
     unsharded = replace(run, shard=None)
     tasks = set()
     for dataset in job.datasets:
@@ -111,23 +175,172 @@ def stage_bundle(run: EffectiveRun, job: JobConfig, run_id: str) -> Path:
         for task in job.tasks
         if task.path is not None and task.git_url is None
     )
+    excludes = (*CONTROLLER_EXCLUDES, *runner_class("unityhpc").BUNDLE_EXCLUDES)
+    skipped = _unneeded_files(run, job, tasks, dataset_files, metadata_key)
     destination = run.root / ".cache/unity-bundles" / run_id
+    _check_layout(destination, job, archive)
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(mkdtemp(prefix=f".{run_id}-", dir=destination.parent))
-    for directory, dirs, names in os.walk(run.root):
-        source = Path(directory)
-        if source not in tasks and (source / "task.toml").is_file():
-            dirs.clear()
-            continue
-        dirs[:] = [name for name in dirs if name not in UNSTAGED]
-        target = staging / source.relative_to(run.root)
-        target.mkdir(exist_ok=True)
-        # os.walk does not enter linked folders. Link them so the controller rejects them.
-        for name in [*names, *(name for name in dirs if (source / name).is_symlink())]:
-            os.link(source / name, target / name, follow_symlinks=False)
-    shutil.rmtree(destination, ignore_errors=True)
-    staging.rename(destination)
+    try:
+        size = 0
+        for directory, dirs, names in os.walk(run.root):
+            source = Path(directory)
+            if (source / "task.toml").is_file() and (archive or source not in tasks):
+                dirs.clear()
+                continue
+            relative = source.relative_to(run.root)
+            # Skip what the controller excludes anyway; the manifest stays the same.
+            dirs[:] = [
+                name
+                for name in dirs
+                if name not in UNSTAGED and not _excluded(relative / name, excludes)
+            ]
+            names = [
+                name
+                for name in names
+                if not _excluded(relative / name, excludes) and source / name not in skipped
+            ]
+            if source == run.root:
+                # Only this function writes a task archive. Never ship one from the tree.
+                dirs[:] = [name for name in dirs if name != TASK_ARCHIVE]
+                names = [name for name in names if name != TASK_ARCHIVE]
+            target = staging / relative
+            target.mkdir(exist_ok=True)
+            # os.walk does not enter linked folders. Link them so the controller rejects them.
+            for name in [*names, *(name for name in dirs if (source / name).is_symlink())]:
+                os.link(source / name, target / name, follow_symlinks=False)
+                info = os.lstat(source / name)
+                if stat.S_ISREG(info.st_mode):
+                    size += info.st_size
+        if archive:
+            size += _write_task_archive(run.root, tasks, staging / TASK_ARCHIVE, excludes)
+        if size > MAX_BUNDLE_BYTES:
+            raise ValueError(
+                f"the Unity bundle would hold {size:,} bytes, over the controller limit of "
+                f"{MAX_BUNDLE_BYTES:,} bytes (256 MiB); select fewer tasks or dataset files"
+            )
+        shutil.rmtree(destination, ignore_errors=True)
+        staging.rename(destination)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     return destination
+
+
+def _excluded(relative: Path, patterns: tuple[str, ...]) -> bool:
+    """The controller's rule: a pattern matches the base name or the bundle-relative path."""
+    path = relative.as_posix()
+    return any(fnmatch(relative.name, pattern) or fnmatch(path, pattern) for pattern in patterns)
+
+
+def _check_layout(stage: Path, job: JobConfig, archive: bool) -> None:
+    """Refuse to replace a stage built with the other task layout.
+
+    Fetch rebuilds the stage and attests it against the submitted manifest, so a layout
+    switch would discard the only copy that still matches an in-flight campaign.
+    """
+    if not stage.is_dir():
+        return
+    packed = (stage / TASK_ARCHIVE).is_file()
+    folders = any(
+        (stage / task.path / "task.toml").is_file()
+        for task in job.tasks
+        if task.path is not None and task.git_url is None and not task.path.is_absolute()
+    ) or any(
+        (stage / dataset.path).is_dir()
+        and any((child / "task.toml").is_file() for child in (stage / dataset.path).iterdir())
+        for dataset in job.datasets
+        if dataset.is_local() and not dataset.path.is_absolute()
+    )
+    if (archive and folders and not packed) or (not archive and packed):
+        held, wanted = (
+            ("task folders", "a task archive") if archive else ("a task archive", "task folders")
+        )
+        raise ValueError(
+            f"{stage} holds {held}, but this run ships {wanted}. Fetch a campaign submitted "
+            "with that layout with fetch-staged-unity.py, or remove the stage to rebuild it."
+        )
+
+
+def _unneeded_files(
+    run: EffectiveRun, job: JobConfig, tasks: set[Path], dataset_files: dict, key: str
+) -> set[Path]:
+    """Return the listed dataset files that no selected task needs.
+
+    Each selected task names its dataset in task.toml [metadata]. A task without a listed
+    value, or a task that cannot be read here, ships every listed file. Files that
+    dataset_files does not list always ship.
+    """
+    if not dataset_files:
+        return set()
+    experiment = run.path.parent
+    listed = {}
+    for value, paths in dataset_files.items():
+        listed[value] = {Path(os.path.normpath(experiment / path)) for path in paths}
+        if outside := [path for path in listed[value] if not path.is_relative_to(run.root)]:
+            raise ValueError(
+                f"unity_bundle.dataset_files path is outside the repository: {outside[0]}"
+            )
+    every = set().union(*listed.values())
+    needed = every
+    if tasks and all(d.is_local() for d in job.datasets) and not any(t.git_url for t in job.tasks):
+        values = set()
+        for task in tasks:
+            metadata = tomllib.loads((task / "task.toml").read_text()).get("metadata")
+            value = metadata.get(key) if isinstance(metadata, dict) else None
+            values.add(value if isinstance(value, str) else None)
+        if all(value in listed for value in values):
+            needed = set().union(*(listed[value] for value in values))
+    if missing := sorted(path for path in needed if not path.is_file()):
+        names = ", ".join(path.relative_to(run.root).as_posix() for path in missing)
+        raise ValueError(f"unity_bundle.dataset_files names missing files: {names}")
+    return every - needed
+
+
+def _write_task_archive(
+    root: Path, tasks: set[Path], destination: Path, excludes: tuple[str, ...]
+) -> int:
+    """Pack the selected task folders into one byte-stable tar and return its size.
+
+    Like the controller's own tar, it holds files only, with the controller's exclusions
+    and modes. Members are sorted by path with fixed headers, so a rebuild from the same
+    tree gives the same bytes and fetch can attest it.
+    """
+    files = []
+    for task in tasks:
+        if not task.is_relative_to(root):
+            raise ValueError(f"selected task is outside the repository: {task}")
+        relative = task.relative_to(root)
+        if any(_excluded(part, excludes) for part in (relative, *relative.parents[:-1])):
+            raise ValueError(f"selected task is excluded from the Unity bundle: {relative}")
+        for directory, dirs, names in os.walk(task):
+            source = Path(directory)
+            dirs[:] = [n for n in dirs if not _excluded((source / n).relative_to(root), excludes)]
+            shipped = [n for n in names if not _excluded((source / n).relative_to(root), excludes)]
+            for name in [*dirs, *shipped]:
+                path = source / name
+                mode = path.lstat().st_mode
+                # Stricter than the controller, which skips special files: a task in the
+                # archive must hold exactly the files it held as a folder.
+                if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                    raise ValueError(
+                        "task archives hold only regular files and folders: "
+                        f"{path.relative_to(root).as_posix()}"
+                    )
+                if stat.S_ISREG(mode):
+                    files.append((path.relative_to(root).as_posix(), path, mode & 0o777))
+    with (
+        destination.open("xb") as stream,
+        tarfile.open(fileobj=stream, mode="w", format=tarfile.PAX_FORMAT) as packed,
+    ):
+        for name, path, mode in sorted(files):
+            data = path.read_bytes()
+            # TarInfo defaults to mtime 0, uid and gid 0, and empty owner names.
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), mode
+            packed.addfile(info, io.BytesIO(data))
+    destination.chmod(0o644)
+    return destination.stat().st_size
 
 
 def runner_request(

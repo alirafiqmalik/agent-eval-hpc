@@ -7,7 +7,8 @@ import copy
 import json
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -93,6 +94,10 @@ class EffectiveRun:
     task_list: Path | None
     task_names: frozenset[str] | None
     environment: dict[str, str]
+    # Set on the node from a Unity task archive: the folder that holds the unpacked tasks,
+    # and the task names the archive holds under each repository-relative dataset path.
+    task_root: Path | None = None
+    archived_tasks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -139,6 +144,9 @@ class EffectiveRun:
                 changes = _mapping(overlay.get(section, {}), f"variant {section}")
                 config = _merge(config, changes)
                 payload = config.copy()
+                if section == "runner":
+                    # Bundle settings are read at submit and never reach the remote run.
+                    payload.pop("unity_bundle", None)
                 if section == "job" and any(
                     isinstance(dataset, dict) and dataset.get("task_names")
                     for dataset in config.get("datasets") or []
@@ -181,21 +189,33 @@ class EffectiveRun:
     def has_selection(self) -> bool:
         return self.shard is not None or self.task_list is not None
 
+    def task_path(self, path: Path) -> Path:
+        """Where a repository-relative task or dataset path is on this machine."""
+        if self.task_root is None:
+            return self.root / path
+        return self.task_root / _repo_relative(self.root, path)
+
     def dataset_tasks(self, dataset: DatasetConfig) -> list[Path]:
-        base = self.root / dataset.path
-        if not base.is_dir():
+        base = self.task_path(dataset.path)
+        if self.task_root is not None:
+            # The archive's names are the task folders the bundle would hold.
+            relative = base.relative_to(self.task_root).as_posix()
+            names = list(self.archived_tasks.get(relative, ()))
+        elif not base.is_dir():
             raise ValueError(f"dataset path does not exist: {base}")
+        else:
+            names = [child.name for child in base.iterdir() if (child / "task.toml").is_file()]
         patterns = dataset.task_names or []
         if any(Path(name).name != name or name in (".", "..") for name in patterns):
             raise ValueError("invalid task name in dataset task_names")
-        tasks = sorted(child for child in base.iterdir() if (child / "task.toml").is_file())
+        tasks = sorted(names)
         if patterns:
             exact = set(patterns)
             globs = [pattern for pattern in patterns if any(c in pattern for c in "*?[")]
             tasks = [
                 task
                 for task in tasks
-                if task.name in exact or any(fnmatch(task.name, pattern) for pattern in globs)
+                if task in exact or any(fnmatch(task, pattern) for pattern in globs)
             ]
             if not tasks:
                 raise ValueError(f"dataset task_names matched no tasks: {base}")
@@ -203,14 +223,14 @@ class EffectiveRun:
             tasks = [
                 task
                 for task in tasks
-                if not any(fnmatch(task.name, pattern) for pattern in dataset.exclude_task_names)
+                if not any(fnmatch(task, pattern) for pattern in dataset.exclude_task_names)
             ]
         tasks = tasks[: dataset.n_tasks]
         if not tasks and not self.has_selection:
             raise ValueError(f"dataset contains no tasks: {base}")
         if self.task_names is not None:
-            tasks = [task for task in tasks if task.name in self.task_names]
-        return tasks[_shard(self.shard)]
+            tasks = [task for task in tasks if task in self.task_names]
+        return [base / task for task in tasks[_shard(self.shard)]]
 
     def validated_job(self) -> JobConfig:
         job = JobConfig.model_validate(copy.deepcopy(self.job))
@@ -229,7 +249,7 @@ class EffectiveRun:
             raise ValueError("task selection is empty across all datasets")
         for task in job.tasks:
             if task.path is not None and task.git_url is None:
-                _require_task(self.root / task.path)
+                _require_task(self.task_path(task.path))
         return job
 
 

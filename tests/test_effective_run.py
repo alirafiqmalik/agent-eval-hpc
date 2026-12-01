@@ -1,9 +1,13 @@
+import fnmatch
+import hashlib
 import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -13,10 +17,32 @@ import yaml
 from agentic_eval.cli import main
 from agentic_eval.jobs import EffectiveRun, validate_job
 from agentic_eval.launch import main as launch
-from agentic_eval.launch import run_job, stage_job, unpack_run
-from agentic_eval.unity import request_for
+from agentic_eval.launch import run_job, stage_job, unpack_run, unpack_tasks
+from agentic_eval.unity import CONTROLLER_EXCLUDES, request_for
+from runners.budget import Budget
+from runners.interface import request_digest
+from runners.unityhpc.adapter import UnityRunner
 
 ROOT = Path(__file__).resolve().parents[1]
+# campaign_contract.BASE_EXCLUDES in the Unity controller.
+BASE_EXCLUDES = (
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".env",
+    ".env.*",
+    ".ssh",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "*.pyc",
+    "*.pem",
+    "*.key",
+)
+TASK_FILES = ("environment/.gitkeep", "instruction.md", "task.toml", "tests/.gitkeep")
 
 
 @pytest.fixture
@@ -45,6 +71,49 @@ def job(tmp_path, monkeypatch):
         "hardware: {id: sample, gpu_count: 0, allocated_cpus: 2, allocated_memory_mb: 1024}\n"
     )
     return job
+
+
+def _opt_in(job, settings="{task_archive: true}"):
+    """Ship tasks as an archive. Archives, like the controller's tar, hold files only."""
+    for task in job.parent.rglob("task.toml"):
+        for folder in ("environment", "tests"):
+            (task.parent / folder / ".gitkeep").touch()
+    with (job.parent / "runner.yaml").open("a") as runner:
+        runner.write(f"unity_bundle: {settings}\n")
+
+
+def _inventory(bundle):
+    """A replica of the controller's inventory(), which digests what a bundle ships."""
+    exclusions = (*BASE_EXCLUDES, *UnityRunner.BUNDLE_EXCLUDES)
+    files, size = [], 0
+    for directory, dirs, names in os.walk(bundle):
+        base = Path(directory).relative_to(bundle)
+
+        def excluded(name, base=base):
+            path = str(base / name)
+            return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(path, p) for p in exclusions)
+
+        dirs[:] = sorted(d for d in dirs if not excluded(d))
+        for name in [*dirs, *sorted(name for name in names if not excluded(name))]:
+            path = Path(directory) / name
+            assert not path.is_symlink(), path
+            if path.is_file():
+                data = path.read_bytes()
+                size += len(data)
+                files.append(
+                    {
+                        "path": str(path.relative_to(bundle)),
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "size": len(data),
+                        "mode": path.stat().st_mode & 0o777,
+                    }
+                )
+    digest = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
+    return {"sha256": digest.hexdigest(), "files": files, "size_bytes": size}
+
+
+def _sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _selected(staged):
@@ -112,24 +181,50 @@ def test_variant_hardware_merges_and_selection_payload_stays_small(job, tmp_path
         EffectiveRun.load(job, task_list=tmp_path.parent / "outside.txt")
 
 
-def test_unity_bundle_holds_the_selected_tasks_the_remote_run_selects(job, tmp_path, monkeypatch):
+@pytest.mark.parametrize("archive", [False, True], ids=["folders", "archive"])
+def test_unity_bundle_holds_the_selected_tasks_the_remote_run_selects(
+    job, tmp_path, monkeypatch, archive
+):
     (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
     (tmp_path / "names.txt").write_text("b\nc\nf\na\n")
+    if archive:
+        _opt_in(job)
     run = EffectiveRun.load(
         job, runner_config=Path("connection.yaml"), shard="1/2", task_list=Path("names.txt")
     )
     request = request_for(tmp_path, job, "probe", run=run)
     tasks = request.bundle / "experiments/sample"
-    assert {p.parent.relative_to(tasks).as_posix() for p in tasks.rglob("task.toml")} == {
-        "a/a",
-        "a/b",
-        "a/c",
-        "a/f",
-        "b/a",
-    }
+    unsharded = {"a/a", "a/b", "a/c", "a/f", "b/a"}
+    packed = request.bundle / "harbor-tasks.tar"
+    if archive:
+        assert not list(tasks.rglob("task.toml"))
+        assert stat.S_IMODE(packed.stat().st_mode) == 0o644
+        with tarfile.open(packed) as members:
+            members = members.getmembers()
+        assert [m.name for m in members] == sorted(
+            f"experiments/sample/{task}/{part}" for task in unsharded for part in TASK_FILES
+        )
+        assert all(
+            m.isfile() and m.mtime == 0 and m.uid == m.gid == 0 and m.uname == m.gname == ""
+            for m in members
+        )
+    else:
+        assert not packed.exists()
+        assert {
+            p.parent.relative_to(tasks).as_posix() for p in tasks.rglob("task.toml")
+        } == unsharded
     for name, value in request.environment.items():
         monkeypatch.setenv(name, value)
     remote = EffectiveRun.load(request.bundle / request.argv[2])
+    if archive:
+        unpacked = tmp_path / "scratch/archive"
+        remote = unpack_tasks(remote, packed, unpacked)
+        # Only this node's shard reaches the disk.
+        assert {p.parent.relative_to(unpacked).as_posix() for p in unpacked.rglob("task.toml")} == {
+            "experiments/sample/a/b",
+            "experiments/sample/a/f",
+        }
+        remote.validated_job()
     for dataset in run.validated_job().datasets:
         assert [t.name for t in remote.dataset_tasks(dataset)] == [
             t.name for t in run.dataset_tasks(dataset)
@@ -140,6 +235,32 @@ def test_unity_bundle_holds_the_selected_tasks_the_remote_run_selects(job, tmp_p
     run = EffectiveRun.load(job, runner_config=Path("connection.yaml"), task_list=Path("names.txt"))
     with pytest.raises(ValueError, match="experiments/sample/b is selected; drop it"):
         request_for(tmp_path, job, "probe", run=run)
+
+
+def test_unity_task_archive_selects_each_dataset_like_task_folders(job, tmp_path, monkeypatch):
+    job.write_text(
+        "job_name: sample\nagents: [{name: oracle}]\ndatasets:\n"
+        "  - {path: experiments/sample/a, task_names: [c, f]}\n"
+        "  - {path: experiments/sample/a, exclude_task_names: [c, f]}\n"
+        "  - {path: experiments/sample/a, n_tasks: 2}\n"
+    )
+    _opt_in(job)
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    (tmp_path / "names.txt").write_text("a\nc\nf\nz\n")
+    run = EffectiveRun.load(
+        job, runner_config=Path("connection.yaml"), shard="0/2", task_list=Path("names.txt")
+    )
+    request = request_for(tmp_path, job, "probe", run=run)
+    for name, value in request.environment.items():
+        monkeypatch.setenv(name, value)
+    remote = EffectiveRun.load(request.bundle / request.argv[2])
+    unpacked = tmp_path / "scratch/archive"
+    remote = unpack_tasks(remote, request.bundle / "harbor-tasks.tar", unpacked)
+    # Datasets that share a path keep their own filters, as with task folders.
+    expected = {"datasets-0": {"c"}, "datasets-1": {"a"}, "datasets-2": {"a"}}
+    assert _selected(stage_job(job, tmp_path / "folders", run=run)) == expected
+    assert _selected(stage_job(job, tmp_path / "archive", run=remote)) == expected
+    assert sorted(p.parent.name for p in unpacked.rglob("task.toml")) == ["a", "c"]
 
 
 def test_variant_job_keeps_bundled_task_filters_without_transporting_names(
@@ -406,3 +527,342 @@ def test_unity_archive_layout_with_and_without_scratch(job, tmp_path, monkeypatc
             if path.is_file() and path != archive
         } == expected
         assert list(scratch.iterdir()) == []
+
+
+def test_unity_task_archive_is_byte_stable(job, tmp_path):
+    _opt_in(job)
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    run = EffectiveRun.load(job, runner_config=Path("connection.yaml"))
+    stages = []
+    for run_id in ("first", "first", "second"):
+        bundle = request_for(tmp_path, job, run_id, run=run).bundle
+        stages.append((_sha256(bundle / "harbor-tasks.tar"), _inventory(bundle)["sha256"]))
+        # File times do not reach the archive.
+        os.utime(job.parent / "a/a/task.toml", (1, 1))
+    assert stages[0] == stages[1] == stages[2]
+
+
+def test_unity_task_archive_applies_controller_excludes(job, tmp_path, monkeypatch):
+    _opt_in(job)
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    task = job.parent / "a/a"
+    (task / "tests/__pycache__").mkdir()
+    (task / "tests/__pycache__/x.pyc").write_bytes(b"cache")
+    (task / "tests/.env").write_text("SECRET=1\n")
+    (task / "id_rsa").write_text("key\n")
+    # A stray archive at the root must never ship or replace the task folders.
+    bogus = tmp_path / "bogus/experiments/sample/a/q"
+    for part in TASK_FILES:
+        (bogus / part).parent.mkdir(parents=True, exist_ok=True)
+        (bogus / part).touch()
+    stray = tmp_path / "harbor-tasks.tar"
+    with tarfile.open(stray, "w") as packed:
+        packed.add(tmp_path / "bogus/experiments", "experiments")
+    shutil.rmtree(tmp_path / "bogus")
+
+    def load():
+        return EffectiveRun.load(job, runner_config=Path("connection.yaml"))
+
+    bundle = request_for(tmp_path, job, "probe", run=load()).bundle
+    with tarfile.open(bundle / "harbor-tasks.tar") as packed:
+        names = packed.getnames()
+    assert "experiments/sample/a/a/tests/.gitkeep" in names
+    assert not [n for n in names if any(p in n for p in ("__pycache__", ".env", "id_rsa", "/q/"))]
+    assert _sha256(bundle / "harbor-tasks.tar") != _sha256(stray)
+
+    bundles = tmp_path / ".cache/unity-bundles"
+    (task / "tests/link.sh").symlink_to(task / "instruction.md")
+    with pytest.raises(ValueError, match="experiments/sample/a/a/tests/link.sh"):
+        request_for(tmp_path, job, "probe", run=load())
+    (task / "tests/link.sh").unlink()
+    (task / "linked").symlink_to(task / "tests", target_is_directory=True)
+    with pytest.raises(ValueError, match="experiments/sample/a/a/linked"):
+        request_for(tmp_path, job, "probe", run=load())
+    (task / "linked").unlink()
+    # A failed build removes its scratch stage and keeps the previous one.
+    assert [p.name for p in bundles.iterdir()] == ["probe"]
+
+    runner = job.parent / "runner.yaml"
+    runner.write_text(runner.read_text().replace("task_archive: true", "task_archive: false"))
+    folders = request_for(tmp_path, job, "folders", run=load()).bundle
+    assert not (folders / "harbor-tasks.tar").exists()
+
+    # A local run reads the task folders, whatever sits at the root.
+    (job.parent / "agent/prompts").mkdir()
+    (job.parent / "agent/prompts/system.md").touch()
+    harbor = tmp_path / "harbor"
+    harbor.write_text(f"#!{sys.executable}\n")
+    harbor.chmod(0o755)
+    monkeypatch.setattr("agentic_eval.launch.shutil.which", lambda _: str(harbor))
+    monkeypatch.setattr("agentic_eval.launch.post_run", lambda *_: None)
+    logs = tmp_path / "output/logs"
+    assert launch([str(job), "--jobs-dir", str(logs), "--staging-dir", str(tmp_path / "s")]) == 0
+    assert _selected(tmp_path / "s/job.yaml") == {
+        "datasets-0": {"a", "b", "c", "f", "z"},
+        "datasets-1": {"a"},
+    }
+
+
+def test_unity_bundle_settings_stay_out_of_the_request_environment(job, tmp_path, monkeypatch):
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    variant = tmp_path / "variant.yaml"
+    variant.write_text("runner: {walltime_seconds: 120}\n")
+    runner = UnityRunner(
+        ROOT / "src/runners/unityhpc/connections/config.yaml",
+        Budget(tmp_path / "budget.json", gpu_hours=None, cpu_hours=None),
+    )
+
+    def load(variant=variant):
+        return EffectiveRun.load(job, variant=variant, runner_config=Path("connection.yaml"))
+
+    before = load()
+    plain = load(None).environment
+    submitted = request_for(tmp_path, job, "probe", run=before)
+    declaration = runner.declaration(submitted)
+    manifest = _inventory(submitted.bundle)
+    # Opt in by renaming a new runner.yaml over the old one. The stage hard-links the old
+    # file, so an in-place edit would change the manifest that fetch attests.
+    settings = job.parent / "runner.yaml"
+    replacement = job.parent / "runner.yaml.new"
+    replacement.write_text(settings.read_text() + "unity_bundle: {task_archive: true}\n")
+    replacement.replace(settings)
+    after = load()
+    assert after.runner["unity_bundle"] == {"task_archive": True}
+    assert after.environment == before.environment
+    assert load(None).environment == plain
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text("runner: {walltime_seconds: 120, unity_bundle: {task_archive: false}}\n")
+    assert load(overlay).environment == before.environment
+
+    # .cache/rag-expansion/fetch-staged-unity.py reuses the submitted stage this way.
+    calls = []
+
+    def existing_bundle(run, _job, run_id):
+        calls.append(run_id)
+        path = run.root / ".cache/unity-bundles" / run_id
+        assert (path / run.path.relative_to(run.root)).is_file()
+        return path
+
+    monkeypatch.setattr("agentic_eval.unity.stage_bundle", existing_bundle)
+    fetched = request_for(tmp_path, job, "probe", run=after)
+    assert calls == ["probe"]
+    assert runner.declaration(fetched) == declaration
+    assert request_digest(fetched) == request_digest(submitted)
+    assert list(submitted.bundle.rglob("task.toml"))
+    assert _inventory(submitted.bundle) == manifest
+
+
+def test_unity_dataset_files_follow_the_selected_task_metadata(job, tmp_path):
+    experiment = job.parent
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    for task in experiment.rglob("task.toml"):
+        benchmark = "b" if task.parent.name == "b" else "a"
+        task.write_text(f'[metadata]\nbenchmark = "{benchmark}"\n')
+    resources = experiment / "resources"
+    resources.mkdir()
+    for name in ("a.bin", "b.bin", "c.bin", "shared.bin"):
+        (resources / name).write_text(name)
+    with (experiment / "runner.yaml").open("a") as runner:
+        runner.write(
+            "unity_bundle:\n  dataset_files:\n    a: [resources/a.bin]\n"
+            "    b: [resources/b.bin]\n    c: [resources/c.bin]\n"
+        )
+
+    def shipped(names=None):
+        (tmp_path / "names.txt").write_text(names or "")
+        run = EffectiveRun.load(
+            job,
+            runner_config=Path("connection.yaml"),
+            task_list=Path("names.txt") if names else None,
+        )
+        bundle = request_for(tmp_path, job, "probe", run=run).bundle
+        return {p.name for p in (bundle / "experiments/sample/resources").iterdir()}
+
+    assert shipped() == {"a.bin", "b.bin", "shared.bin"}
+    # Ownership follows task metadata, not folders: b/a is an "a" task.
+    assert shipped("a\nc\n") == {"a.bin", "shared.bin"}
+    # A file no selected task needs may be missing.
+    (resources / "c.bin").unlink()
+    assert shipped() == {"a.bin", "b.bin", "shared.bin"}
+    task = experiment / "a/z/task.toml"
+    task.write_text('[metadata]\nbenchmark = "other"\n')
+    with pytest.raises(ValueError, match="missing files: experiments/sample/resources/c.bin"):
+        shipped()
+    (resources / "c.bin").write_text("c")
+    assert shipped() == {"a.bin", "b.bin", "c.bin", "shared.bin"}
+    task.write_text("[metadata]\n")
+    assert shipped() == {"a.bin", "b.bin", "c.bin", "shared.bin"}
+    task.write_text('[metadata]\nbenchmark = "a"\n')
+    assert shipped() == {"a.bin", "b.bin", "shared.bin"}
+
+
+def test_unity_stage_prunes_controller_exclusions_without_changing_the_manifest(job, tmp_path):
+    assert CONTROLLER_EXCLUDES == BASE_EXCLUDES
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    for path in (
+        "experiments/sample/output/run/result.json",
+        "experiments/sample/tools/__pycache__/helper.cpython-312.pyc",
+        "experiments/sample/tools/helper.py",
+        "experiments/sample/sandbox/sandbox.sif",
+        "experiments/sample/.env",
+        "experiments/sample/a/a/tests/__pycache__/x.pyc",
+        "src/runners/unityhpc/connections/local.yaml",
+        "artifacts/large.bin",
+        "notes/kept.md",
+    ):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(path)
+    (tmp_path / "AGENT.md").write_text("guide")
+    (tmp_path / "AGENTS.md").symlink_to("AGENT.md")
+    run = EffectiveRun.load(job, runner_config=Path("connection.yaml"))
+    bundle = request_for(tmp_path, job, "probe", run=run).bundle
+    linked = {p.relative_to(bundle).as_posix() for p in bundle.rglob("*") if not p.is_dir()}
+    assert "notes/kept.md" in linked and "experiments/sample/tools/helper.py" in linked
+    assert (
+        not {
+            "AGENTS.md",
+            "experiments/sample/output/run/result.json",
+            "experiments/sample/sandbox/sandbox.sif",
+            "src/runners/unityhpc/connections/local.yaml",
+        }
+        & linked
+    )
+    # The walk before pruning linked everything but .git, .venv, .cache.
+    unpruned = tmp_path / ".cache/unpruned"
+    for directory, dirs, names in os.walk(tmp_path):
+        dirs[:] = [name for name in dirs if name not in (".git", ".venv", ".cache")]
+        target = unpruned / Path(directory).relative_to(tmp_path)
+        target.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            os.link(Path(directory) / name, target / name, follow_symlinks=False)
+    assert _inventory(bundle) == _inventory(unpruned)
+
+
+def test_unity_bundle_over_the_controller_limit_fails_before_submit(job, tmp_path, monkeypatch):
+    _opt_in(job)
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    run = EffectiveRun.load(job, runner_config=Path("connection.yaml"))
+    bundle = request_for(tmp_path, job, "probe", run=run).bundle
+    size = _inventory(bundle)["size_bytes"]
+    monkeypatch.setattr("agentic_eval.unity.MAX_BUNDLE_BYTES", size - 1)
+    with pytest.raises(ValueError, match="over the controller limit"):
+        request_for(tmp_path, job, "probe", run=run)
+    assert [p.name for p in bundle.parent.iterdir()] == ["probe"]
+    monkeypatch.setattr("agentic_eval.unity.MAX_BUNDLE_BYTES", size)
+    request_for(tmp_path, job, "probe", run=run)
+
+
+def test_unity_stage_keeps_the_layout_it_was_submitted_with(job, tmp_path):
+    _opt_in(job, "")
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    runner = job.parent / "runner.yaml"
+    settings = runner.read_text()
+
+    def stage(run_id, archive):
+        runner.write_text(settings + f"  task_archive: {str(archive).lower()}\n")
+        run = EffectiveRun.load(job, runner_config=Path("connection.yaml"))
+        return request_for(tmp_path, job, run_id, run=run).bundle
+
+    folders = stage("old", False)
+    with pytest.raises(ValueError, match="holds task folders, but this run ships a task archive"):
+        stage("old", True)
+    assert list(folders.rglob("task.toml")) and not (folders / "harbor-tasks.tar").exists()
+    packed = stage("new", True)
+    with pytest.raises(ValueError, match="submitted with that layout with fetch-staged-unity.py"):
+        stage("new", False)
+    assert (packed / "harbor-tasks.tar").is_file()
+    assert stage("new", True) == packed
+
+
+@pytest.mark.parametrize("scratch", [True, False], ids=["node-local", "no-tmpdir"])
+def test_unity_task_archive_runs_from_a_read_only_bundle(job, tmp_path, monkeypatch, scratch):
+    experiment = job.parent
+    prompt = experiment / "agent/prompts/system.md"
+    prompt.parent.mkdir()
+    prompt.touch()
+    (experiment / "sandbox").mkdir()
+    (experiment / "sandbox/sandbox.def").touch()
+    for task in experiment.rglob("task.toml"):
+        task.write_text('[environment]\ndocker_image = "sandbox.sif"\n')
+    for script_path, artifact in [
+        ("trajectory/export.py", "trajectory.jsonl"),
+        ("eval/summarize.py", "results/summary.json"),
+    ]:
+        script = experiment / "tools" / script_path
+        script.parent.mkdir(parents=True)
+        script.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            f"(Path(sys.argv[1]) / {artifact!r}).write_text('ok')\n"
+        )
+    _opt_in(job)
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    (tmp_path / "names.txt").write_text("b\nc\nf\na\n")
+    run = EffectiveRun.load(
+        job, runner_config=Path("connection.yaml"), shard="1/2", task_list=Path("names.txt")
+    )
+    request = request_for(tmp_path, job, "probe", run=run)
+    # The controller ships a read-only copy. Never chmod the stage: it hard-links the fixture.
+    source = tmp_path / ".cache/source"
+    shutil.copytree(request.bundle, source)
+    shutil.copyfile(ROOT / "src/runners/unityhpc/jobs/task.sh", source / "task.sh")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python3"
+    python.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
+    harbor = bin_dir / "harbor"
+    harbor.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, re, stat, sys, yaml\nfrom pathlib import Path\n"
+        "config = Path(sys.argv[sys.argv.index('--config') + 1])\n"
+        "staged = {}\n"
+        "for dataset in yaml.safe_load(config.read_text())['datasets']:\n"
+        "    path = Path(dataset['path'])\n"
+        "    staged[path.name] = sorted(task.name for task in path.iterdir())\n"
+        "    for task in path.iterdir():\n"
+        "        image = re.search(r'docker_image = \"(.+)\"', (task / 'task.toml').read_text())\n"
+        "        assert Path(image[1]).is_absolute() and Path(image[1]).is_file()\n"
+        "        assert all(p.stat().st_mode & stat.S_IWUSR for p in task.rglob('*'))\n"
+        "staged['scratch'] = sorted(p.name for p in config.parent.iterdir())\n"
+        "staged['output'] = sorted(p.name for p in Path(os.environ['HPC_OUTPUT_DIR']).iterdir())\n"
+        "Path(os.environ['RUN_MARKER']).write_text(json.dumps(staged))\n"
+    )
+    harbor.chmod(0o755)
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "sandbox.sif").write_text("cached")
+    # A launch killed before its cleanup leaves an unpacked archive. task.sh removes it.
+    (output / "task-archive-killed/experiments").mkdir(parents=True)
+    work = tmp_path / "scratch"
+    work.mkdir()
+    marker = tmp_path / "marker.json"
+    env = {
+        **os.environ,
+        **request.environment,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HPC_OUTPUT_DIR": str(output),
+        "RUN_MARKER": str(marker),
+    }
+    for name in ("EVAL_RUNTIME_ROOT", "EVAL_MODEL_SERVER_MODE", "SLURM_JOB_ID", "TMPDIR"):
+        env.pop(name, None)
+    if scratch:
+        env["TMPDIR"] = str(work)
+    subprocess.run(["chmod", "-R", "a-w", str(source)], check=True)
+    try:
+        subprocess.run(
+            ["bash", str(source / "task.sh"), str(source / request.argv[2])],
+            env=env,
+            check=True,
+            timeout=60,
+        )
+    finally:
+        subprocess.run(["chmod", "-R", "u+w", str(source)], check=True)
+    staged = json.loads(marker.read_text())
+    assert staged.pop("datasets-0") == ["b", "f"]
+    # The unpacked archive is gone before Harbor starts.
+    assert staged.pop("scratch") == ["datasets-0", "job.yaml"]
+    archives = [name for name in staged.pop("output") if name.startswith("task-archive")]
+    assert archives == ["task-archive-killed"]
+    assert staged == {}
+    assert list(work.iterdir()) == []
+    assert not list(output.glob("task-archive*"))

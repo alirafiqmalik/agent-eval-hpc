@@ -12,8 +12,10 @@ import stat
 import subprocess
 import sys
 import tarfile
+from dataclasses import replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from tempfile import mkdtemp
 
 import yaml
 from harbor.models.job.config import JobConfig
@@ -114,6 +116,60 @@ def _patch_image(destination: Path, image: Path) -> None:
         task_file.write_text(patched)
 
 
+def _owner_writable(root: Path) -> None:
+    """Let the owner remove a copy of a read-only source tree."""
+    for directory, _, names in os.walk(root):
+        for path in (Path(directory), *(Path(directory) / name for name in names)):
+            mode = path.lstat().st_mode
+            if not stat.S_ISLNK(mode) and not mode & stat.S_IWUSR:
+                path.chmod(stat.S_IMODE(mode) | stat.S_IWUSR)
+
+
+def unpack_tasks(run: EffectiveRun, archive: Path, destination: Path) -> EffectiveRun:
+    """Unpack only the tasks this run selects from a Unity task archive.
+
+    The archive holds the tasks selected before the shard. Each dataset selects from the
+    names under its own path, as it would from the bundle's task folders, so only this
+    node's tasks reach the disk.
+    """
+    job = JobConfig.model_validate(copy.deepcopy(run.job))
+    with tarfile.open(archive) as tasks:
+        members = tasks.getmembers()
+        archived = {}
+        for member in members:
+            path = PurePosixPath(member.name)
+            if path.name == "task.toml":
+                archived.setdefault(path.parent.parent.as_posix(), set()).add(path.parent.name)
+        run = replace(
+            run,
+            task_root=destination,
+            archived_tasks={base: tuple(sorted(names)) for base, names in archived.items()},
+        )
+        selected = [
+            run.task_path(task.path)
+            for task in job.tasks
+            if task.path is not None and task.git_url is None
+        ]
+        for dataset in job.datasets:
+            if dataset.is_local():
+                selected.extend(run.dataset_tasks(dataset))
+        wanted = {PurePosixPath(task.relative_to(destination).as_posix()) for task in selected}
+        destination.mkdir(parents=True, exist_ok=True)
+        # The data filter keeps content and the owner's exec bit, but sets owner read and
+        # write and drops group/other write. Task folders do not keep exact modes either:
+        # the controller extracts them under umask 077.
+        tasks.extractall(
+            destination,
+            [
+                member
+                for member in members
+                if not wanted.isdisjoint(PurePosixPath(member.name).parents)
+            ],
+            filter="data",
+        )
+    return run
+
+
 def stage_job(
     job: Path, staging_dir: Path, image: Path | None = None, *, run: EffectiveRun | None = None
 ) -> Path:
@@ -143,6 +199,7 @@ def stage_job(
         destination.mkdir(parents=True)
         for task in selected:
             shutil.copytree(task, destination / task.name)
+            _owner_writable(destination / task.name)
         if image is not None:
             _patch_image(destination, image)
         item["path"] = str(destination.resolve())
@@ -153,7 +210,8 @@ def stage_job(
         raise ValueError("task selection is empty across all datasets")
     if "datasets" in config:
         config["datasets"] = datasets
-    if image is not None:
+    # Tasks under task_root are absent from the source tree, so stage them even without an image.
+    if image is not None or run.task_root is not None:
         for index, (item, task) in enumerate(
             zip(config.get("tasks", []), harbor_job.tasks, strict=True)
         ):
@@ -162,8 +220,10 @@ def stage_job(
             destination = staging_dir / f"tasks-{index}"
             if destination.exists():
                 shutil.rmtree(destination)
-            shutil.copytree(run.root / task.path, destination)
-            _patch_image(destination, image)
+            shutil.copytree(run.task_path(task.path), destination)
+            _owner_writable(destination)
+            if image is not None:
+                _patch_image(destination, image)
             item["path"] = str(destination.resolve())
     for agent in config.get("agents", []):
         if (agent.get("model_name") or "").startswith("hosted_vllm/"):
@@ -182,20 +242,42 @@ def run_job(
     image: Path | None = None,
     *,
     staging_dir: Path | None = None,
+    task_archive: Path | None = None,
     run: EffectiveRun | None = None,
 ) -> int:
-    """Validate the job, run Harbor, then write logs and results."""
+    """Validate the job, run Harbor, then write logs and results.
+
+    task_archive names a Unity bundle's task archive. Its selected tasks are unpacked,
+    staged, and then removed again.
+    """
     run = run or EffectiveRun.load(job)
-    run.validated_job()
-    job = run.path
-    jobs_dir.mkdir(parents=True, exist_ok=True)
-    if (
-        staging_dir is not None
-        or image is not None
-        or run.has_selection
-        or run.environment.keys() & CONFIG_ENV.values()
-    ):
-        job = stage_job(job, staging_dir or jobs_dir.parent / "staged", image, run=run).resolve()
+    unpacked = None
+    try:
+        if task_archive is not None:
+            jobs_dir.mkdir(parents=True, exist_ok=True)
+            if staging_dir is not None:
+                unpacked = staging_dir / "archive"
+                shutil.rmtree(unpacked, ignore_errors=True)
+            else:
+                # Without node-local scratch, unpack beside the job output.
+                unpacked = Path(mkdtemp(prefix="task-archive-", dir=jobs_dir.parent))
+            run = unpack_tasks(run, task_archive, unpacked)
+        run.validated_job()
+        job = run.path
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        if (
+            staging_dir is not None
+            or image is not None
+            or run.has_selection
+            or run.environment.keys() & CONFIG_ENV.values()
+            or run.task_root is not None
+        ):
+            job = stage_job(
+                job, staging_dir or jobs_dir.parent / "staged", image, run=run
+            ).resolve()
+    finally:
+        if unpacked is not None:
+            shutil.rmtree(unpacked, ignore_errors=True)
     experiment = run.path.parent
     env = {**os.environ, **run.environment}
     pythonpath = [str(run.root / "src"), str(experiment / "tools")]
@@ -220,8 +302,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--staging-dir", type=Path)
     parser.add_argument("--base-url")
     parser.add_argument("--image", type=Path)
+    parser.add_argument("--task-archive", type=Path)
     args = parser.parse_args(argv)
-    return run_job(args.job, args.jobs_dir, args.base_url, args.image, staging_dir=args.staging_dir)
+    return run_job(
+        args.job,
+        args.jobs_dir,
+        args.base_url,
+        args.image,
+        staging_dir=args.staging_dir,
+        task_archive=args.task_archive,
+    )
 
 
 def unpack_run(destination: Path) -> None:

@@ -1,12 +1,16 @@
 import json
+import shutil
+import stat
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import yaml
 from harbor.models.job.config import JobConfig
 
+from agentic_eval.jobs import EffectiveRun
 from agentic_eval.launch import harbor_command, stage_job
 from agentic_eval.unity import request_for
 
@@ -38,6 +42,7 @@ def test_unity_request_uses_the_experiment_gpu():
     request = request_for(ROOT, JOB, "starter-001", RUNNER)
     assert request.bundle == ROOT / ".cache/unity-bundles/starter-001"
     assert (request.bundle / request.argv[2]).is_file()
+    assert not (request.bundle / "harbor-tasks.tar").exists()
     assert request.argv == (
         "bash",
         "src/runners/unityhpc/jobs/task.sh",
@@ -145,6 +150,64 @@ def test_staging_can_patch_read_only_controller_source(tmp_path):
         f'docker_image = "{tmp_path / "sandbox.sif"}"'
         in (staged_task / "example/task.toml").read_text()
     )
+
+
+def test_stage_job_reads_tasks_from_task_root(tmp_path):
+    root = tmp_path / "source"
+    (root / "experiments/sample").mkdir(parents=True)
+    (root / "pyproject.toml").write_text("")
+    job = root / "experiments/sample/job.yaml"
+    job.write_text(
+        "datasets:\n  - path: experiments/sample/tasks\n"
+        "tasks:\n  - path: experiments/sample/single\n"
+    )
+    unpacked = tmp_path / "unpacked"
+    for name in ("tasks/example", "single"):
+        task = unpacked / "experiments/sample" / name
+        (task / "environment").mkdir(parents=True)
+        (task / "tests").mkdir()
+        (task / "instruction.md").write_text("")
+        (task / "task.toml").write_text('[environment]\ndocker_image = "sandbox.sif"\n')
+    run = replace(
+        EffectiveRun.load(job),
+        task_root=unpacked,
+        archived_tasks={"experiments/sample/tasks": ("example",)},
+    )
+    run.validated_job()
+    for image in (None, tmp_path / "sandbox.sif"):
+        staged = stage_job(job, tmp_path / f"staged-{image is None}", image, run=run)
+        data = yaml.safe_load(staged.read_text())
+        dataset = Path(data["datasets"][0]["path"])
+        single = Path(data["tasks"][0]["path"])
+        assert [p.name for p in dataset.iterdir()] == ["example"]
+        assert single == staged.parent / "tasks-0"
+        expected = f'"{image}"' if image else '"sandbox.sif"'
+        for task in (dataset / "example", single):
+            assert f"docker_image = {expected}" in (task / "task.toml").read_text()
+
+
+def test_staged_copies_of_read_only_tasks_are_owner_writable(tmp_path):
+    root = tmp_path / "source"
+    task = root / "experiments/sample/tasks/example"
+    (task / "tests").mkdir(parents=True)
+    (root / "pyproject.toml").write_text("")
+    (task / "task.toml").write_text('[environment]\ndocker_image = "sandbox.sif"\n')
+    (task / "tests/test.sh").write_text("exit 0\n")
+    job = root / "experiments/sample/job.yaml"
+    job.write_text("datasets:\n  - path: experiments/sample/tasks\n")
+    read_only = [(task / "tests/test.sh", 0o444), (task / "tests", 0o555), (task, 0o555)]
+    for path, mode in read_only:
+        path.chmod(mode)
+    try:
+        for image in (None, tmp_path / "sandbox.sif"):
+            staged = stage_job(job, tmp_path / f"staged-{image is None}", image)
+            copy = Path(yaml.safe_load(staged.read_text())["datasets"][0]["path"]) / "example"
+            assert all(p.stat().st_mode & stat.S_IWUSR for p in (copy, *copy.rglob("*")))
+            assert stat.S_IMODE((copy / "tests/test.sh").stat().st_mode) == 0o644
+            shutil.rmtree(staged.parent)
+    finally:
+        for path, _ in reversed(read_only):
+            path.chmod(0o755)
 
 
 def test_harbor_shard_override_copies_only_selected_tasks(tmp_path, monkeypatch):

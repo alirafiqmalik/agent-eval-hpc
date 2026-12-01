@@ -141,6 +141,8 @@ cleanup() {
     if [[ -n "${local_work_dir}" ]]; then
         rm -rf -- "${local_work_dir}"
     fi
+    # Without TMPDIR, launch unpacks task archives here. A killed launch leaves them behind.
+    rm -rf -- "${output_dir}"/task-archive-* || true
     if [[ -f "${server_script}.model-dir" ]]; then
         rm -rf -- "$(cat "${server_script}.model-dir")"
     fi
@@ -155,6 +157,10 @@ if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" ]]; then
     launch_args+=(--staging-dir "${local_work_dir}/staged")
     cp -- "${image}" "${local_work_dir}/sandbox.sif"
     image="${local_work_dir}/sandbox.sif"
+fi
+# Only stage_bundle writes this file. It holds the selected Harbor task folders.
+if [[ -f "${repo_root}/harbor-tasks.tar" ]]; then
+    launch_args+=(--task-archive "${repo_root}/harbor-tasks.tar")
 fi
 
 export PYTHONPATH="${repo_root}/src:${experiment_dir}/tools${PYTHONPATH:+:${PYTHONPATH}}"
