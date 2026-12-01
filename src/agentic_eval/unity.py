@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-from dataclasses import dataclass
+import shutil
+from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 
 import yaml
+from harbor.models.job.config import JobConfig
 
 from agentic_eval.jobs import EffectiveRun
 from runners.discovery import load_runner
@@ -16,6 +19,8 @@ from runners.interface import ExecutionRequest
 
 HARDWARE_KEYS = ("id", "gpu_count", "allocated_cpus", "allocated_memory_mb")
 GPU_KEYS = ("gpu_name", "gpu_memory_mb")
+# Folders the controller never ships. .cache also holds the staged bundles.
+UNSTAGED = (".git", ".venv", ".cache")
 
 
 def validate_runner(experiment: dict) -> tuple[dict, int]:
@@ -66,7 +71,7 @@ def request_for(
     run = run or EffectiveRun.load(job_path, runner_config=runner_config)
     if run.root != root.resolve():
         raise ValueError("job file is outside the repository")
-    run.validated_job()
+    job = run.validated_job()
     hardware, walltime = validate_runner(run.runner)
     connection = yaml.safe_load(run.connection.read_text())
     attempts = connection.get("max_attempts") if type(connection) is dict else None
@@ -74,7 +79,7 @@ def request_for(
         raise ValueError("runner connection requires an integer attempt count")
     return ExecutionRequest(
         run_id,
-        run.root,
+        stage_bundle(run, job, run_id),
         ("bash", "src/runners/unityhpc/jobs/task.sh", run.path.relative_to(run.root).as_posix()),
         ("harbor-jobs.tar.gz",),
         hardware,
@@ -82,6 +87,47 @@ def request_for(
         attempts,
         run.environment,
     )
+
+
+def stage_bundle(run: EffectiveRun, job: JobConfig, run_id: str) -> Path:
+    """Link the repository into .cache/unity-bundles/<run_id> with only this run's tasks.
+
+    The controller ships every file under the bundle path, up to 256 MiB, and the
+    generated benchmarks hold far more task folders than one run reads. The remote
+    side applies the shard again, so the bundle keeps every task before the shard.
+    """
+    if Path(run_id).name != run_id or run_id in (".", ".."):
+        raise ValueError(f"run id cannot name a folder: {run_id}")
+    unsharded = replace(run, shard=None)
+    tasks = set()
+    for dataset in job.datasets:
+        if dataset.is_local():
+            selected = unsharded.dataset_tasks(dataset)
+            if not selected:
+                raise ValueError(f"no task of {dataset.path} is selected; drop it from the job")
+            tasks.update(task.resolve() for task in selected)
+    tasks.update(
+        (run.root / task.path).resolve()
+        for task in job.tasks
+        if task.path is not None and task.git_url is None
+    )
+    destination = run.root / ".cache/unity-bundles" / run_id
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(mkdtemp(prefix=f".{run_id}-", dir=destination.parent))
+    for directory, dirs, names in os.walk(run.root):
+        source = Path(directory)
+        if source not in tasks and (source / "task.toml").is_file():
+            dirs.clear()
+            continue
+        dirs[:] = [name for name in dirs if name not in UNSTAGED]
+        target = staging / source.relative_to(run.root)
+        target.mkdir(exist_ok=True)
+        # os.walk does not enter linked folders. Link them so the controller rejects them.
+        for name in [*names, *(name for name in dirs if (source / name).is_symlink())]:
+            os.link(source / name, target / name, follow_symlinks=False)
+    shutil.rmtree(destination, ignore_errors=True)
+    staging.rename(destination)
+    return destination
 
 
 def runner_request(
@@ -99,6 +145,8 @@ def runner_request(
     adapter = load_runner(root, runner, run.connection)
     if not hasattr(adapter, "request_for"):
         return request_for(root, job_path, run_id, walltime_seconds=walltime_seconds, run=run)
+    if getattr(adapter, "supports_selection", False):
+        return adapter.request_for(root, job_path, run_id, walltime_seconds, run=run)
     if run.environment:
         raise ValueError(f"the {runner} runner does not support variants or task selection")
     return adapter.request_for(root, job_path, run_id, walltime_seconds)

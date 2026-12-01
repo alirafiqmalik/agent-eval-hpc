@@ -112,6 +112,36 @@ def test_variant_hardware_merges_and_selection_payload_stays_small(job, tmp_path
         EffectiveRun.load(job, task_list=tmp_path.parent / "outside.txt")
 
 
+def test_unity_bundle_holds_the_selected_tasks_the_remote_run_selects(job, tmp_path, monkeypatch):
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    (tmp_path / "names.txt").write_text("b\nc\nf\na\n")
+    run = EffectiveRun.load(
+        job, runner_config=Path("connection.yaml"), shard="1/2", task_list=Path("names.txt")
+    )
+    request = request_for(tmp_path, job, "probe", run=run)
+    tasks = request.bundle / "experiments/sample"
+    assert {p.parent.relative_to(tasks).as_posix() for p in tasks.rglob("task.toml")} == {
+        "a/a",
+        "a/b",
+        "a/c",
+        "a/f",
+        "b/a",
+    }
+    for name, value in request.environment.items():
+        monkeypatch.setenv(name, value)
+    remote = EffectiveRun.load(request.bundle / request.argv[2])
+    for dataset in run.validated_job().datasets:
+        assert [t.name for t in remote.dataset_tasks(dataset)] == [
+            t.name for t in run.dataset_tasks(dataset)
+        ]
+
+    monkeypatch.delenv("EVAL_SHARD")
+    (tmp_path / "names.txt").write_text("z\n")
+    run = EffectiveRun.load(job, runner_config=Path("connection.yaml"), task_list=Path("names.txt"))
+    with pytest.raises(ValueError, match="experiments/sample/b is selected; drop it"):
+        request_for(tmp_path, job, "probe", run=run)
+
+
 def test_variant_job_keeps_bundled_task_filters_without_transporting_names(
     job, tmp_path, monkeypatch
 ):

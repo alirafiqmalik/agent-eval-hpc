@@ -36,7 +36,8 @@ def test_starter_job_is_a_harbor_config():
 
 def test_unity_request_uses_the_experiment_gpu():
     request = request_for(ROOT, JOB, "starter-001", RUNNER)
-    assert request.bundle == ROOT
+    assert request.bundle == ROOT / ".cache/unity-bundles/starter-001"
+    assert (request.bundle / request.argv[2]).is_file()
     assert request.argv == (
         "bash",
         "src/runners/unityhpc/jobs/task.sh",
