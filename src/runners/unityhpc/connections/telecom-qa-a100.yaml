@@ -1,0 +1,15 @@
+# Telecom-QA RAG comparison on A100-SXM4-80GB (8-GPU sapphirerapids nodes).
+# Controller catalog, 2026-12-01: 96 of these GPUs in the two partitions below. Each node has
+# 112 CPUs and 2 TiB for 8 GPUs, so a runner that asks for 14 CPUs lets all 8 GPUs fill.
+gpu_type: a100
+constraint: a100-80g&sapphirerapids
+partitions: [gpu-highvram, gpu-preempt-highvram]
+cpu_partitions: [cpu, cpu-preempt]
+qos: normal
+max_concurrent: 1
+timeout_seconds: 1200
+max_attempts: 2
+allocation_limits:
+  gpu_hours: null
+  cpu_hours: null
+download_limit_gib: null
