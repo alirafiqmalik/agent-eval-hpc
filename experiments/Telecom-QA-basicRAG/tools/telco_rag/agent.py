@@ -27,7 +27,8 @@ def parse_instruction(instruction: str) -> Question:
     kind = item["kind"]
     if kind not in {"mcq", "open"}:
         raise ValueError(f"Unsupported Telecom QA kind {kind!r}")
-    options = tuple(Option(**option) for option in item["options"] or [])
+    choices = item["options"] if kind == "mcq" else item.get("options")
+    options = tuple(Option(**option) for option in choices or [])
     return Question(item["id"], kind, item["question"], options)
 
 

@@ -91,6 +91,19 @@ def test_first_json_fence(telco_tools):
     assert [option.text for option in item.options] == ["Wrong", "Right"]
 
 
+def test_parse_open_question_without_options(telco_tools):
+    from telco_rag.agent import parse_instruction
+
+    task = {"id": "telco-dpr-000000", "kind": "open", "question": "What is the timer?"}
+    item = parse_instruction(f"```json\n{json.dumps(task)}\n```\n")
+    assert (item.id, item.kind, item.question, item.options) == (
+        task["id"],
+        "open",
+        task["question"],
+        (),
+    )
+
+
 def test_deepspecs_prompt(telco_tools):
     from telco_rag.prompts import NO_CONTEXT, Question, final
 

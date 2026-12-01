@@ -17,6 +17,7 @@ RUN_FILES = (
     "lock.json",
     "agent/trajectory.json",
     "agent/answer.json",
+    "agent/diagnostics.json",
     "agent/rag_trace.json",
     "verifier/details.json",
     "task/task.toml",
