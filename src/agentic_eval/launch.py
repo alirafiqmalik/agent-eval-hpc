@@ -330,6 +330,7 @@ def write_evaluation_manifest(
     receipts: list[dict],
     *,
     summary: dict | None = None,
+    unpacked: bool = False,
 ) -> tuple[Path, dict]:
     hardware_paths = list(output.glob("*/.controller/hardware-*.json"))
     hardware_verified = bool(hardware_paths) and all(
@@ -357,7 +358,7 @@ def write_evaluation_manifest(
         "slurm_job_ids": [task.get("job_id") for task in tasks],
         "hardware_verified": hardware_verified,
         "artifacts": receipts,
-        "unpacked": summary is not None,
+        "unpacked": unpacked or summary is not None,
         "summary": {
             key: (summary or {}).get(key) for key in ("passed", "total", "expected_total", "errors")
         },
@@ -369,6 +370,13 @@ def write_evaluation_manifest(
         previous = json.loads(path.read_text())
         if isinstance(previous, dict):
             timestamp = previous.pop("collected_at", None)
+            derived = {"unpacked", "summary", "complete"}
+            if summary is None and (
+                {key: value for key, value in previous.items() if key not in derived}
+                == {key: value for key, value in manifest.items() if key not in derived}
+            ):
+                manifest.update({key: previous[key] for key in derived if key in previous})
+                manifest["unpacked"] |= unpacked
             if timestamp is not None and previous == manifest:
                 return path, manifest | {"collected_at": timestamp}
     manifest["collected_at"] = datetime.now(UTC).isoformat()

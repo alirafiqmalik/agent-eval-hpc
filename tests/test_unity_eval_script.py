@@ -180,7 +180,7 @@ def test_archive_download_keeps_manifest_on_refetch(tmp_path, monkeypatch, entry
     assert entry.main(argv) == 0
     assert path.read_bytes() == first_bytes
     manifest = json.loads(first_bytes)
-    assert manifest["unpacked"] is False
+    assert manifest["unpacked"] is (entry_point == "unpack-fetch")
     assert manifest["complete"] is None
     assert manifest["hardware_verified"] is True
     assert manifest["artifacts"][0]["path"] == "harbor-jobs.tar.gz"

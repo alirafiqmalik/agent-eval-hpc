@@ -183,6 +183,8 @@ make evaluate \
 
 Experiments listed under `drive_backup` in `local.yaml` back up each run to Google Drive through rclone after fetch. The backup only adds files, checks Drive's SHA-256 of each one, and writes a receipt to `output/.drive-backup/`. `python -m runners.unityhpc.backup restore` downloads a payload into a new folder and verifies it.
 
+The restored run contains the archives and their provenance. Run collection to regenerate local scoring summaries from those archives.
+
 Pass the same `RUNNER_CONFIG=<connection.yaml>` to each Make command when using a custom connection. For local execution, `make run RUN_ID=<id> EXPERIMENT=<job.yaml>` uses Harbor on the current machine and requires a usable sandbox image and model endpoint. The CLI also accepts `run --base-url`.
 
 ## Run on Modal

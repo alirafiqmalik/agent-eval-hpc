@@ -24,7 +24,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from fnmatch import fnmatch
 from functools import partial
@@ -57,7 +57,7 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}")
 
 
 class BackupError(ValueError):
-    """Drive does not hold a verified copy of the payload."""
+    """A backup or restore cannot be verified."""
 
 
 class NotEligible(ValueError):
@@ -79,6 +79,7 @@ class Payload:
     name: str
     source: Path
     files: dict[str, str]
+    records: dict[str, str] = field(default_factory=dict)
 
     def sums(self) -> str:
         return "".join(f"{digest}  {path}\n" for path, digest in sorted(self.files.items()))
@@ -120,7 +121,7 @@ def settings_for(experiment: Path) -> Settings | None:
 
 
 def run_payload(run: Path) -> Payload:
-    """The fetched artifacts, with the controller's digests, and the two run records."""
+    """The fixed archive inventory and collection-independent run provenance."""
     manifest_path = run / MANIFEST
     if not manifest_path.is_file():
         raise NotEligible(f"{run.name} has no {MANIFEST}")
@@ -129,21 +130,54 @@ def run_payload(run: Path) -> Payload:
         raise NotEligible(f"{run.name} campaign is {manifest.get('campaign_state')}")
     base = run.resolve()
     files = {}
+    artifacts = {}
     for receipt in manifest["artifacts"]:
-        local = Path(receipt["verified_path"]).resolve()
+        local = (base / receipt["verified_path"]).resolve()
         if not local.is_relative_to(base):
             raise BackupError(f"{run.name} artifact is outside the run folder: {local}")
         if not local.is_file() or local.stat().st_size != receipt["size_bytes"]:
             raise BackupError(f"{run.name} artifact is missing or changed: {local}")
-        files[local.relative_to(base).as_posix()] = receipt["sha256"]
-    for record in (MANIFEST, SUBMIT_ARGS):
-        if (run / record).is_file():
-            files[record.as_posix()] = _sha256(run / record)
-    return Payload(f"runs/{run.name}", run, files)
+        relative = local.relative_to(base).as_posix()
+        files[relative] = receipt["sha256"]
+        artifacts[relative] = {
+            "path": relative,
+            "verified_path": relative,
+            "size_bytes": receipt["size_bytes"],
+            "sha256": receipt["sha256"],
+        }
+    if (run / SUBMIT_ARGS).is_file():
+        files[SUBMIT_ARGS.as_posix()] = _sha256(run / SUBMIT_ARGS)
+    provenance = {
+        key: manifest[key]
+        for key in (
+            "campaign_state",
+            "source_sha256",
+            "request_sha256",
+            "slurm_job_ids",
+            "hardware_verified",
+        )
+        if key in manifest
+    }
+    name = MANIFEST.as_posix()
+    content = (
+        json.dumps(
+            provenance
+            | {
+                "run_id": manifest.get("run_id", run.name),
+                "unpacked": False,
+                "artifacts": [artifacts[path] for path in sorted(artifacts)],
+            },
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
+    files[name] = _digest(content)
+    return Payload(f"runs/{run.name}", run, files, {name: content})
 
 
 def asset_payload(kind: str, folder: Path) -> Payload:
-    """Every regular file in the folder. The fingerprint names the content."""
+    """Fingerprint the regular files remaining after credential and cache exclusions."""
     if not folder.is_dir():
         raise BackupError(f"asset {kind} is not a folder: {folder}")
     files = {}
@@ -197,14 +231,21 @@ def _push(settings: Settings, payload: Payload, *, dry_run: bool) -> dict:
         "source": payload.source.as_posix(),
         "destination": destination,
         "files": len(payload.files),
-        "bytes": sum((payload.source / path).stat().st_size for path in payload.files),
+        "bytes": sum(
+            len(payload.records[path].encode())
+            if path in payload.records
+            else (payload.source / path).stat().st_size
+            for path in payload.files
+        ),
         "sums_sha256": _digest(sums),
         "uploaded": len(missing),
     }
     if dry_run:
         return {**record, "status": "planned"}
     if invalid := [
-        path for path in missing if _sha256(payload.source / path) != payload.files[path]
+        path
+        for path in missing
+        if path not in payload.records and _sha256(payload.source / path) != payload.files[path]
     ]:
         raise BackupError(f"Local {payload.name} does not match at {', '.join(invalid[:5])}")
     _upload(payload, destination, sums, missing, committed is None)
@@ -213,10 +254,15 @@ def _push(settings: Settings, payload: Payload, *, dry_run: bool) -> dict:
 
 def _upload(payload: Payload, destination: str, sums: str, missing: list, commit: bool) -> None:
     with TemporaryDirectory() as scratch:
-        if missing:
+        local_missing = [path for path in missing if path not in payload.records]
+        if local_missing:
             listed = Path(scratch) / "files"
-            listed.write_text("".join(path + "\n" for path in missing))
+            listed.write_text("".join(path + "\n" for path in local_missing))
             _rclone("copy", payload.source, destination, "--files-from-raw", listed)
+        for path in sorted(payload.records.keys() & set(missing)):
+            record = Path(scratch) / Path(path).name
+            record.write_text(payload.records[path], encoding="utf-8")
+            _rclone("copyto", record, f"{destination}/{path}")
         remote = _listing(destination)
         if bad := sorted(p for p, h in payload.files.items() if remote.get(p) != h):
             raise BackupError(f"Drive {payload.name} does not match at {', '.join(bad[:5])}")
@@ -368,7 +414,6 @@ def _listing(destination: str) -> dict[str, str]:
 
 
 def _rclone(*args, check: bool = True) -> subprocess.CompletedProcess:
-    """Copies refuse to change an existing file. rclone retries failed transfers."""
     command = ["rclone", *map(str, args), "--contimeout", "10s", "--timeout", "1m"]
     if args[0] in {"copy", "copyto"}:
         command += ["--immutable", "--checksum", "--retries", "5"]

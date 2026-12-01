@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentic_eval.launch import write_evaluation_manifest
 from runners.unityhpc import backup
 
 pytestmark = pytest.mark.skipif(shutil.which("rclone") is None, reason="needs rclone")
@@ -118,6 +119,37 @@ def test_receipt_does_not_skip_a_different_destination(repo, tmp_path):
     config_path.write_text(yaml.safe_dump(document))
     assert backup.backup_experiment(experiment, ["r1"]) == 0
     assert _files(drive / "runs/r1") == _files(replacement / "demo-bkup/runs/r1")
+
+
+@pytest.mark.parametrize("score_first", [False, True])
+def test_scoring_and_refetch_keep_one_immutable_backup(repo, tmp_path, score_first):
+    experiment, drive = repo
+    run = _run(experiment)
+    path = run / backup.MANIFEST
+    campaign = {"state": "completed", "tasks": [{"state": "completed", "job_id": "1"}]}
+    artifacts = json.loads(path.read_text())["artifacts"]
+    summary = {"expected_total": 1, "total": 1, "passed": 1, "complete": True, "errors": 0}
+
+    def collect(scored, unpacked):
+        write_evaluation_manifest(
+            run,
+            run.name,
+            None,
+            campaign,
+            artifacts,
+            summary=summary if scored else None,
+            unpacked=unpacked,
+        )
+        return backup.push(backup.settings_for(experiment), backup.run_payload(run))
+
+    assert collect(score_first, score_first)["uploaded"] == 4
+    committed = _files(drive / "runs/r1")
+    assert collect(not score_first, True)["uploaded"] == 0
+    assert _files(drive / "runs/r1") == committed
+    assert json.loads(path.read_text())["complete"] is True
+    target = tmp_path / "restored"
+    assert backup.restore(backup.settings_for(experiment), "runs/r1", target) == 4
+    assert backup.run_payload(target).files == backup.run_payload(run).files
 
 
 def test_differing_drive_file_is_kept_and_nothing_is_committed(repo):

@@ -147,7 +147,9 @@ def main(argv: list[str] | None = None) -> int:
                 unpack_run(args.output)
             if needs_manifest and has_archive:
                 job = submission.run.path if submission else args.job
-                write_evaluation_manifest(args.output, args.run_id, job, campaign, receipts)
+                write_evaluation_manifest(
+                    args.output, args.run_id, job, campaign, receipts, unpacked=not args.no_unpack
+                )
             if backup is not None:
                 backup(args.output)
             return 0
