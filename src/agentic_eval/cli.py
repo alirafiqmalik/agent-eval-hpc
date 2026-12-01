@@ -15,6 +15,7 @@ from agentic_eval.jobs import (
 )
 from agentic_eval.launch import run_job, unpack_run, write_evaluation_manifest
 from agentic_eval.unity import runner_request, submission_for, validate_runner
+from agentic_eval.waves.commands import add_waves_parser, run_waves
 from runners.discovery import load_runner
 from runners.modalcloud.adapter import check_runner
 
@@ -76,6 +77,7 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--walltime-seconds", type=int)
             add_selection_args(command)
     add_report_parser(actions)
+    add_waves_parser(actions)
     return commands
 
 
@@ -85,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "report":
             print(run_report(args))
             return 0
+        if args.command == "waves":
+            return run_waves(args)
         root = Path.cwd()
         if args.command in {"status", "cancel"}:
             runner = _runner(root, args)

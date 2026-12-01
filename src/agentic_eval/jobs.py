@@ -195,7 +195,10 @@ class EffectiveRun:
             return self.root / path
         return self.task_root / _repo_relative(self.root, path)
 
-    def dataset_tasks(self, dataset: DatasetConfig) -> list[Path]:
+    def dataset_tasks(
+        self, dataset: DatasetConfig, *, listings: dict[Path, list[str]] | None = None
+    ) -> list[Path]:
+        """Select a dataset's tasks. `listings` caches folder listings across calls."""
         base = self.task_path(dataset.path)
         if self.task_root is not None:
             # The archive's names are the task folders the bundle would hold.
@@ -203,8 +206,12 @@ class EffectiveRun:
             names = list(self.archived_tasks.get(relative, ()))
         elif not base.is_dir():
             raise ValueError(f"dataset path does not exist: {base}")
+        elif listings is not None and base in listings:
+            names = listings[base]
         else:
             names = [child.name for child in base.iterdir() if (child / "task.toml").is_file()]
+            if listings is not None:
+                listings[base] = names
         patterns = dataset.task_names or []
         if any(Path(name).name != name or name in (".", "..") for name in patterns):
             raise ValueError("invalid task name in dataset task_names")

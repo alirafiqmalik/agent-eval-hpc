@@ -287,6 +287,7 @@ def read_gpu(run: Path, data: Collection) -> None:
             job_id = str(receipt["job_id"]) if receipt.get("job_id") is not None else None
             allocation = f"{directory}/{job_id or 'allocation'}-{suffix}"
             gpus = receipt.get("gpus")
+            first = mapping(gpus[0]) if isinstance(gpus, list) and gpus else {}
             data.allocations.append(
                 Allocation(
                     allocation,
@@ -296,6 +297,8 @@ def read_gpu(run: Path, data: Collection) -> None:
                     receipt.get("node"),
                     len(gpus) if isinstance(gpus, list) else None,
                     receipt.get("verified"),
+                    string(first.get("name")),
+                    integer(first.get("memory_mb")),
                 )
             )
             if suffix not in samples:

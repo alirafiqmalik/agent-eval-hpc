@@ -73,6 +73,8 @@ class Allocation:
     node: str | None
     gpu_count: int | None
     verified: bool | None
+    gpu_name: str | None = None
+    gpu_memory_mb: int | None = None
 
 
 @dataclass
