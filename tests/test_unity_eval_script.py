@@ -130,13 +130,14 @@ def test_submit_retries_uncertain_response_with_same_request(monkeypatch):
     assert runner.requests == [request, request]
 
 
-@pytest.mark.parametrize("entry_point", ["fetch", "collect"])
-def test_archive_only_download_writes_manifest(tmp_path, monkeypatch, entry_point):
+@pytest.mark.parametrize("entry_point", ["fetch", "collect", "unpack-fetch"])
+def test_archive_download_keeps_manifest_on_refetch(tmp_path, monkeypatch, entry_point):
     from types import SimpleNamespace
 
     from agentic_eval import cli
 
     campaign = {"state": "completed", "tasks": [{"state": "completed", "job_id": "1"}]}
+    job = tmp_path / "job.yaml"
 
     class Runner:
         def status(self, run_id):
@@ -144,33 +145,41 @@ def test_archive_only_download_writes_manifest(tmp_path, monkeypatch, entry_poin
 
         def fetch(self, run_id, output):
             archive = output / "evaluation/harbor-jobs.tar.gz"
-            archive.parent.mkdir(parents=True)
+            archive.parent.mkdir(parents=True, exist_ok=True)
             archive.write_bytes(b"archive fixture")
             hardware = archive.parent / ".controller/hardware-1.json"
-            hardware.parent.mkdir()
+            hardware.parent.mkdir(exist_ok=True)
             hardware.write_text('{"verified": true}')
             return [{"path": archive.name, "verified_path": str(archive)}]
 
-    entry = cli if entry_point == "fetch" else unity_eval
+        def backup(self, output):
+            assert (output / "results/evaluation-manifest.json").is_file()
+
+    entry = unity_eval if entry_point == "collect" else cli
     monkeypatch.setattr(unity_eval, "repository_root", lambda job: tmp_path)
     monkeypatch.setattr(entry, "load_runner", lambda *args: Runner())
     monkeypatch.setattr(
         entry,
         "submission_for",
         lambda *args, **kwargs: SimpleNamespace(
-            run=SimpleNamespace(connection=None), receipt=tmp_path / "missing-receipt"
+            run=SimpleNamespace(connection=None, path=job), receipt=tmp_path / "missing-receipt"
         ),
     )
-    job = tmp_path / "job.yaml"
     output = tmp_path / "out"
-    job_args = ["--job", str(job)] if entry_point == "fetch" else [str(job)]
-    assert (
-        entry.main(
-            [entry_point, *job_args, "--run-id", "fixture", "--output", str(output), "--no-unpack"]
-        )
-        == 0
-    )
-    manifest = json.loads((output / "results/evaluation-manifest.json").read_text())
+    command = "collect" if entry is unity_eval else "fetch"
+    job_args = ["--job", str(job)] if command == "fetch" else [str(job)]
+    argv = [command, *job_args, "--run-id", "fixture", "--output", str(output)]
+    if entry_point == "unpack-fetch":
+        monkeypatch.setattr(cli, "unpack_run", lambda output: (output / "unpacked").touch())
+    else:
+        argv.append("--no-unpack")
+    assert entry.main(argv) == 0
+    assert (output / "unpacked").is_file() == (entry_point == "unpack-fetch")
+    path = output / "results/evaluation-manifest.json"
+    first_bytes = path.read_bytes()
+    assert entry.main(argv) == 0
+    assert path.read_bytes() == first_bytes
+    manifest = json.loads(first_bytes)
     assert manifest["unpacked"] is False
     assert manifest["complete"] is None
     assert manifest["hardware_verified"] is True

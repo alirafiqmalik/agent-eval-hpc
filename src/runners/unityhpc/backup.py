@@ -41,8 +41,18 @@ from runners.unityhpc.connection import local_settings_path
 SUMS = "BACKUP-SHA256SUMS"
 RECEIPTS = Path("output/.drive-backup")
 TERMINAL = {"completed", "failed", "cancelled"}
-# Secrets and caches never leave the machine, whatever an asset folder holds.
-EXCLUDES = (*CONTROLLER_EXCLUDES, ".cache", ".ruff_cache", ".mypy_cache", "*.sif")
+EXCLUDES = (
+    *CONTROLLER_EXCLUDES,
+    ".cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "*.sif",
+    "local.yaml",
+    "rclone.conf*",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+)
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}")
 
 
@@ -159,9 +169,21 @@ def push(settings: Settings, payload: Payload, *, dry_run: bool = False) -> dict
     Drive shows an upload only once it completes, so an interrupted run leaves whole files
     and the next run copies the rest. A Drive file whose digest differs is never replaced.
     """
+    if dry_run:
+        return _push(settings, payload, dry_run=True)
+    receipt = _receipt(settings, payload.name)
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    with open(receipt.with_suffix(".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record = _push(settings, payload, dry_run=False)
+        replace_file(receipt, json.dumps(record, indent=2) + "\n")
+    return record
+
+
+def _push(settings: Settings, payload: Payload, *, dry_run: bool) -> dict:
     if SUMS in payload.files:
         raise BackupError(f"{payload.name} holds a file named {SUMS}")
-    destination = f"{settings.remote}{settings.folder}/{payload.name}"
+    destination = _destination(settings, payload.name)
     sums = payload.sums()
     remote = _listing(destination)
     committed = remote.pop(SUMS, None)
@@ -181,15 +203,12 @@ def push(settings: Settings, payload: Payload, *, dry_run: bool = False) -> dict
     }
     if dry_run:
         return {**record, "status": "planned"}
-    receipt = _receipt(settings, payload.name)
-    receipt.parent.mkdir(parents=True, exist_ok=True)
-    # Drive allows two files with one name, so two processes must not upload one payload.
-    with open(receipt.with_suffix(".lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _upload(payload, destination, sums, missing, committed is None)
-    record = {**record, "status": "verified", "verified_at": datetime.now(UTC).isoformat()}
-    replace_file(receipt, json.dumps(record, indent=2) + "\n")
-    return record
+    if invalid := [
+        path for path in missing if _sha256(payload.source / path) != payload.files[path]
+    ]:
+        raise BackupError(f"Local {payload.name} does not match at {', '.join(invalid[:5])}")
+    _upload(payload, destination, sums, missing, committed is None)
+    return {**record, "status": "verified", "verified_at": datetime.now(UTC).isoformat()}
 
 
 def _upload(payload: Payload, destination: str, sums: str, missing: list, commit: bool) -> None:
@@ -213,7 +232,7 @@ def restore(settings: Settings, name: str, target: Path) -> int:
     if target.exists():
         raise BackupError(f"restore target exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    source = f"{settings.remote}{settings.folder}/{name}"
+    source = _destination(settings, name)
     with TemporaryDirectory(dir=target.parent, prefix=f".{target.name}-") as scratch:
         staging = Path(scratch) / "payload"
         _rclone("copyto", f"{source}/{SUMS}", staging / SUMS)
@@ -316,9 +335,15 @@ def _verified(settings: Settings, payload: Payload) -> bool:
     if not receipt.is_file():
         return False
     record = json.loads(receipt.read_text())
-    return record.get("status") == "verified" and record.get("sums_sha256") == _digest(
-        payload.sums()
+    return (
+        record.get("status") == "verified"
+        and record.get("destination") == _destination(settings, payload.name)
+        and record.get("sums_sha256") == _digest(payload.sums())
     )
+
+
+def _destination(settings: Settings, name: str) -> str:
+    return f"{settings.remote}{settings.folder}/{name}"
 
 
 def _receipt(settings: Settings, name: str) -> Path:
@@ -344,7 +369,7 @@ def _listing(destination: str) -> dict[str, str]:
 
 def _rclone(*args, check: bool = True) -> subprocess.CompletedProcess:
     """Copies refuse to change an existing file. rclone retries failed transfers."""
-    command = ["rclone", *map(str, args)]
+    command = ["rclone", *map(str, args), "--contimeout", "10s", "--timeout", "1m"]
     if args[0] in {"copy", "copyto"}:
         command += ["--immutable", "--checksum", "--retries", "5"]
     result = subprocess.run(command, capture_output=True, text=True)

@@ -107,6 +107,19 @@ def test_interrupted_backup_resumes_with_the_missing_files(repo):
     assert (drive / "runs/r1" / backup.SUMS).is_file()
 
 
+def test_receipt_does_not_skip_a_different_destination(repo, tmp_path):
+    experiment, drive = repo
+    _run(experiment)
+    assert backup.backup_experiment(experiment, ["r1"]) == 0
+    config_path = backup.local_settings_path()
+    document = yaml.safe_load(config_path.read_text())
+    replacement = tmp_path / "replacement"
+    document["drive_backup"]["remote"] = str(replacement)
+    config_path.write_text(yaml.safe_dump(document))
+    assert backup.backup_experiment(experiment, ["r1"]) == 0
+    assert _files(drive / "runs/r1") == _files(replacement / "demo-bkup/runs/r1")
+
+
 def test_differing_drive_file_is_kept_and_nothing_is_committed(repo):
     experiment, drive = repo
     run = _run(experiment)
@@ -120,6 +133,18 @@ def test_differing_drive_file_is_kept_and_nothing_is_committed(repo):
     assert not (drive / "runs/r1" / backup.SUMS).exists()
     assert not (experiment / "output/.drive-backup/runs/r1.json").exists()
     assert (run / "evaluation/harbor-jobs.tar.gz").read_bytes() == b"archive"
+
+
+def test_corrupt_local_archive_is_rejected_before_upload(repo):
+    experiment, drive = repo
+    run = _run(experiment)
+    archive = run / "evaluation/harbor-jobs.tar.gz"
+    archive.write_bytes(b"badcopy")
+    assert backup.backup_experiment(experiment, ["r1"]) == 1
+    assert not (drive / "runs/r1").exists()
+    archive.write_bytes(b"archive")
+    assert backup.backup_experiment(experiment, ["r1"]) == 0
+    assert (drive / "runs/r1/evaluation/harbor-jobs.tar.gz").read_bytes() == b"archive"
 
 
 def test_changed_run_never_replaces_its_committed_backup(repo):

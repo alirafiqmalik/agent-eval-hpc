@@ -12,10 +12,11 @@ import stat
 import subprocess
 import sys
 import tarfile
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from tempfile import mkdtemp
+from tempfile import NamedTemporaryFile, mkdtemp
 
 import yaml
 from harbor.models.job.config import JobConfig
@@ -361,11 +362,20 @@ def write_evaluation_manifest(
             key: (summary or {}).get(key) for key in ("passed", "total", "expected_total", "errors")
         },
         "complete": complete,
-        "collected_at": datetime.now(UTC).isoformat(),
     }
     path = output / "results/evaluation-manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2) + "\n")
+    with suppress(FileNotFoundError, json.JSONDecodeError):
+        previous = json.loads(path.read_text())
+        if isinstance(previous, dict):
+            timestamp = previous.pop("collected_at", None)
+            if timestamp is not None and previous == manifest:
+                return path, manifest | {"collected_at": timestamp}
+    manifest["collected_at"] = datetime.now(UTC).isoformat()
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as staged:
+        json.dump(manifest, staged, indent=2)
+        staged.write("\n")
+    Path(staged.name).replace(path)
     return path, manifest
 
 
