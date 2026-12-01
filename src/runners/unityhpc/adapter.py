@@ -19,6 +19,7 @@ from runners.interface import (
     ExecutionRequest,
     request_digest,
 )
+from runners.unityhpc.backup import backup_after_fetch
 from runners.unityhpc.client import Client, ControllerError
 from runners.unityhpc.connection import load_connection
 
@@ -256,6 +257,10 @@ class UnityRunner:
                 receipts.append(self.client.download(receipt, destination / task["task_id"]))
         self._settle_terminal(status, receipts)
         return receipts
+
+    def backup(self, run: Path) -> None:
+        """Copy a fetched run to Google Drive when local.yaml drive_backup lists it."""
+        backup_after_fetch(run)
 
     def _settle_terminal(self, status: dict, receipts: list[dict]) -> None:
         if not self.budget.path.exists() or status["id"] not in json.loads(

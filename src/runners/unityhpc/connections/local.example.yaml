@@ -22,3 +22,12 @@ server_runtime_root: /work/<pi_group>/<user>/agentic-sfv-arm-runtime
 # Optional. Absolute path on Unity to shared experiment data and derived indexes.
 # Exported to the allocation as EVAL_DATA_ROOT.
 # data_root: /work/<pi_group>/<user>/eval-data
+
+# Optional. Copy-only Google Drive backup through rclone (make backup). Only the
+# experiments listed here back up: each fetched run, and each asset folder once per content.
+# The rclone remote holds the Drive login; root_folder_id selects a shared folder.
+# drive_backup:
+#   remote: "gdrive,root_folder_id=<drive folder id>:"
+#   experiments:
+#     experiments/private/<name>:
+#       assets: {tasks: tasks}

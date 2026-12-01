@@ -102,6 +102,8 @@ def collect(
     )
     complete = manifest["complete"]
     print(json.dumps({"manifest": str(manifest_path), **manifest["summary"], "complete": complete}))
+    if hasattr(runner, "backup"):
+        runner.backup(output)
     if complete is False:
         raise IncompleteEvaluationError(f"incomplete evaluation; inspect {manifest_path}")
     return manifest

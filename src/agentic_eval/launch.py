@@ -12,10 +12,11 @@ import stat
 import subprocess
 import sys
 import tarfile
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from tempfile import mkdtemp
+from tempfile import NamedTemporaryFile, mkdtemp
 
 import yaml
 from harbor.models.job.config import JobConfig
@@ -329,6 +330,7 @@ def write_evaluation_manifest(
     receipts: list[dict],
     *,
     summary: dict | None = None,
+    unpacked: bool = False,
 ) -> tuple[Path, dict]:
     hardware_paths = list(output.glob("*/.controller/hardware-*.json"))
     hardware_verified = bool(hardware_paths) and all(
@@ -356,16 +358,32 @@ def write_evaluation_manifest(
         "slurm_job_ids": [task.get("job_id") for task in tasks],
         "hardware_verified": hardware_verified,
         "artifacts": receipts,
-        "unpacked": summary is not None,
+        "unpacked": unpacked or summary is not None,
         "summary": {
             key: (summary or {}).get(key) for key in ("passed", "total", "expected_total", "errors")
         },
         "complete": complete,
-        "collected_at": datetime.now(UTC).isoformat(),
     }
     path = output / "results/evaluation-manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2) + "\n")
+    with suppress(FileNotFoundError, json.JSONDecodeError):
+        previous = json.loads(path.read_text())
+        if isinstance(previous, dict):
+            timestamp = previous.pop("collected_at", None)
+            derived = {"unpacked", "summary", "complete"}
+            if summary is None and (
+                {key: value for key, value in previous.items() if key not in derived}
+                == {key: value for key, value in manifest.items() if key not in derived}
+            ):
+                manifest.update({key: previous[key] for key in derived if key in previous})
+                manifest["unpacked"] |= unpacked
+            if timestamp is not None and previous == manifest:
+                return path, manifest | {"collected_at": timestamp}
+    manifest["collected_at"] = datetime.now(UTC).isoformat()
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as staged:
+        json.dump(manifest, staged, indent=2)
+        staged.write("\n")
+    Path(staged.name).replace(path)
     return path, manifest
 
 

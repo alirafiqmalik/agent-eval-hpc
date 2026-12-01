@@ -30,6 +30,7 @@ experiments/<name>/
     solution/solve.sh
   output/<run-id>/logs/     Harbor's trial directory for that run.
   output/<run-id>/results/  Score summary for that run.
+  output/.drive-backup/     Receipts of verified Google Drive backups.
 
 src/agentic_eval/           Commands, job checks, and the Harbor launch.
 src/runners/                Shared runner library.
@@ -38,7 +39,7 @@ src/runners/modalcloud/     Modal app, adapter, sandbox environment, and task.py
 ```
 
 Shared Unity profiles (partitions, GPU type, retries) stay in `src/runners/unityhpc/connections/<profile>.yaml`.
-Per-user settings (controller URL, runtime and model paths, SSH lease) go in the gitignored `connections/local.yaml`, copied from `local.example.yaml`. Never add them to a tracked profile.
+Per-user settings (controller URL, runtime and model paths, SSH lease, Drive backup) go in the gitignored `connections/local.yaml`, copied from `local.example.yaml`. Never add them to a tracked profile.
 Modal uses `src/runners/modalcloud/connections/config.yaml` for app, volume, and limit names. The Modal token stays in `~/.modal.toml`. Modal hardware (GPU type, CPUs, memory) goes in the experiment's `runner.yaml` and `task.toml`.
 `output/` is gitignored. Local tool caches live in `.cache/`, which is also gitignored.
 `experiments/private/` holds local-only data, such as benchmark text that must not be published; it is gitignored, and only its `tasks/`, `resources/` and `judge/` folders ship to Unity.

@@ -133,17 +133,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.command == "fetch":
             recorded = submission and submission.receipt.is_file()
-            campaign = runner.status(args.run_id) if recorded or args.no_unpack else {}
+            backup = getattr(runner, "backup", None)
+            needs_manifest = args.no_unpack or backup is not None
+            campaign = runner.status(args.run_id) if recorded or needs_manifest else {}
             if recorded and not runner.attest(submission.request, campaign)["matched"]:
                 raise ValueError("submission does not match the controller campaign")
             receipts = runner.fetch(args.run_id, args.output)
             print(receipts)
-            if args.no_unpack:
-                if not any(r.get("path", "").endswith("harbor-jobs.tar.gz") for r in receipts):
-                    raise ValueError("campaign has no Harbor results archive")
-                write_evaluation_manifest(args.output, args.run_id, args.job, campaign, receipts)
-            else:
+            has_archive = any(r.get("path", "").endswith("harbor-jobs.tar.gz") for r in receipts)
+            if args.no_unpack and not has_archive:
+                raise ValueError("campaign has no Harbor results archive")
+            if not args.no_unpack:
                 unpack_run(args.output)
+            if needs_manifest and has_archive:
+                job = submission.run.path if submission else args.job
+                write_evaluation_manifest(
+                    args.output, args.run_id, job, campaign, receipts, unpacked=not args.no_unpack
+                )
+            if backup is not None:
+                backup(args.output)
             return 0
         assert submission is not None
         submission.record()
