@@ -507,6 +507,7 @@ def test_repository_gpu_profiles_match_their_allocations(tmp_path, monkeypatch):
     telecom = root / "experiments/Telecom-QA-basicRAG"
     pairs = {
         (telecom / "runner.yaml", "telecom-qa-l40s.yaml"),
+        (telecom / "runner-a100.yaml", "telecom-qa-a100.yaml"),
         (starter / "runner.yaml", "config.yaml"),
         (starter / "runner.yaml", "short.yaml"),
         (specgym / "runner-early-h100.yaml", "specgym-h100.yaml"),
