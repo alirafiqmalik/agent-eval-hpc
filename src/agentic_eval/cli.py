@@ -144,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
                 write_evaluation_manifest(args.output, args.run_id, args.job, campaign, receipts)
             else:
                 unpack_run(args.output)
+            if hasattr(runner, "backup"):
+                runner.backup(args.output)
             return 0
         assert submission is not None
         submission.record()

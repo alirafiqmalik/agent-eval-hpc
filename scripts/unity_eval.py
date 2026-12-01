@@ -173,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     if submission.receipt.is_file() and not runner.attest(submission.request, campaign)["matched"]:
         raise ValueError("submission does not match the controller campaign")
     collect(runner, job, args.run_id, output, campaign, no_unpack=getattr(args, "no_unpack", False))
+    if hasattr(runner, "backup"):
+        runner.backup(output)
     return 0
 
 

@@ -20,7 +20,7 @@ RUNNER_ARGS = --runner "$(RUNNER)" $(if $(RUNNER_CONFIG),--runner-config "$(RUNN
 
 EVAL = $(UV) run --locked agentic-eval
 
-.PHONY: help setup check validate run require-run submit status fetch evaluate collect
+.PHONY: help setup check validate run require-run submit status fetch evaluate collect backup
 
 help:
 	@printf '%s\n' \
@@ -33,6 +33,7 @@ help:
 	  'make fetch RUN_ID=<id>           Download the run into the experiment output' \
 	  'make evaluate RUN_ID=<id>        Submit, wait, fetch, and verify a Unity run' \
 	  'make collect RUN_ID=<id>         Resume collection for an existing Unity run' \
+	  'make backup [RUN_ID=<id>]        Copy finished runs and assets to Drive and verify' \
 	  'Starter rerun: make evaluate RUN_ID=<new-id> RUNNER_CONFIG=src/runners/unityhpc/connections/short.yaml WALLTIME_SECONDS=10800' \
 	  '' \
 	  'Set EXPERIMENT to another job.yaml. Set a new RUN_ID for each submission.' \
@@ -72,3 +73,6 @@ evaluate: require-run
 
 collect: require-run
 	./scripts/collect_unity_eval.sh "$(EXPERIMENT)" $(UNPACK_ARG) --run-id "$(RUN_ID)" $(RUNNER_ARGS) $(SELECTION_ARGS)
+
+backup:
+	$(UV) run --locked python -m runners.unityhpc.backup backup "$(EXPERIMENT_DIR)" $(if $(RUN_ID),--run-id "$(RUN_ID)")

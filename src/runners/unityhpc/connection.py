@@ -18,6 +18,7 @@ LOCAL_KEYS = frozenset(
         "model_cache",
         "workspace_lease",
         "data_root",
+        "drive_backup",
     }
 )
 ENVIRONMENT = {

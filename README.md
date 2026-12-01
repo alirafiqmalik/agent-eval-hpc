@@ -179,6 +179,9 @@ make evaluate \
 | Fetch artifacts | `make fetch RUN_ID=<id> EXPERIMENT=<job.yaml>` |
 | Resume collection after an interruption | `make collect RUN_ID=<id> EXPERIMENT=<job.yaml>` |
 | Cancel a run | `agentic-eval cancel --run-id <id> --runner-config <connection.yaml>` |
+| Back up finished runs to Drive | `make backup EXPERIMENT=<job.yaml>` |
+
+Experiments listed under `drive_backup` in `local.yaml` back up each run to Google Drive through rclone after fetch. The backup only adds files, checks Drive's SHA-256 of each one, and writes a receipt to `output/.drive-backup/`. `python -m runners.unityhpc.backup restore` downloads a payload into a new folder and verifies it.
 
 Pass the same `RUNNER_CONFIG=<connection.yaml>` to each Make command when using a custom connection. For local execution, `make run RUN_ID=<id> EXPERIMENT=<job.yaml>` uses Harbor on the current machine and requires a usable sandbox image and model endpoint. The CLI also accepts `run --base-url`.
 
