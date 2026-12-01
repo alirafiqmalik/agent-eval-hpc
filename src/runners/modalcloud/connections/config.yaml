@@ -4,6 +4,8 @@
 app_name: agentic-eval
 runs_volume: agentic-eval-runs
 model_cache_volume: agentic-eval-model-cache
+# Mounted at /data as EVAL_DATA_ROOT, with the model cache, for prepare_command output.
+data_volume: agentic-eval-data
 registry: agentic-eval-runs
 max_attempts: 1
 # Modal stops a Function call after 24 hours. Keep the grace period below that.

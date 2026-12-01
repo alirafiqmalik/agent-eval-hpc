@@ -79,17 +79,31 @@ def orchestrate(
     environment: dict[str, str],
     walltime_seconds: int,
     runs_volume: str,
+    expected_bundle_sha256: str | None = None,
 ) -> dict:
     run = RUNS / "runs" / run_id
     volume = modal.Volume.from_name(runs_volume)
     # A warm container keeps the volume state from its first mount. Load the new bundle.
     volume.reload()
+    # Shared volumes the adapter mounted: prepared data and the Hugging Face cache.
+    shared = [
+        modal.Volume.from_name(environment[key])
+        for key in ("EVAL_MODAL_DATA", "EVAL_MODAL_MODEL_CACHE")
+        if "EVAL_MODAL_DATA" in environment and environment.get(key)
+    ]
+    for item in shared:
+        item.reload()
     started = time.time()
     shutil.rmtree(REPO, ignore_errors=True)
     shutil.rmtree(OUTPUT, ignore_errors=True)
     OUTPUT.mkdir(parents=True)
-    with tarfile.open(run / "bundle.tar.gz") as bundle:
-        bundle.extractall(REPO, filter="data")
+    with (run / "bundle.tar.gz").open("rb") as source:
+        bundle_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+        if expected_bundle_sha256 is not None and bundle_sha256 != expected_bundle_sha256:
+            raise ValueError("submitted bundle digest differs from the requested source")
+        source.seek(0)
+        with tarfile.open(fileobj=source) as bundle:
+            bundle.extractall(REPO, filter="data")
     env = {
         **os.environ,
         **environment,
@@ -103,10 +117,12 @@ def orchestrate(
         exit_code = 124
     destination = run / "output"
     shutil.rmtree(destination, ignore_errors=True)
+    destination.mkdir(parents=True)
     files, missing = _collect(outputs, destination)
     finished = time.time()
     record = {
         "exit_code": exit_code,
+        "bundle_sha256": bundle_sha256,
         "timed_out": exit_code == 124,
         "started_at": started,
         "finished_at": finished,
@@ -116,5 +132,7 @@ def orchestrate(
         "function_call_id": modal.current_function_call_id(),
     }
     (destination / "exit.json").write_text(json.dumps(record, indent=2) + "\n")
+    for item in shared:
+        item.commit()
     volume.commit()
     return record

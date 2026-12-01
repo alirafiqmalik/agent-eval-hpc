@@ -16,7 +16,7 @@ from agentic_eval.jobs import (
 from agentic_eval.launch import run_job, unpack_run, write_evaluation_manifest
 from agentic_eval.unity import runner_request, submission_for, validate_runner
 from runners.discovery import load_runner
-from runners.modalcloud.adapter import load_runner_yaml
+from runners.modalcloud.adapter import check_runner
 
 
 def _runner(root: Path, args):
@@ -29,7 +29,7 @@ def _validate_runner(run: EffectiveRun, runner: str | None) -> None:
     server = run.runner.get("model_server")
     mode = server.get("mode") if isinstance(server, dict) else None
     if runner == "modal" or (runner is None and mode == "modal"):
-        load_runner_yaml(run.path.parent)
+        check_runner(run.runner)
     else:
         validate_runner(run.runner)
 
