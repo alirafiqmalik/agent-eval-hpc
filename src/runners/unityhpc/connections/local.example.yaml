@@ -19,6 +19,11 @@ workspace_lease:
 # Optional. ARM GPU (gh200) profiles only: the runtime for the model server.
 server_runtime_root: /work/<pi_group>/<user>/agentic-sfv-arm-runtime
 
+# Required for agents. The only Unity folders that you own. Agents read, write, back up,
+# and delete only under these roots. Every other path on a shared allocation belongs to other users.
+# owned_roots:
+#   - /work/<pi_group>/<user>
+
 # Optional. Absolute path on Unity to shared experiment data and derived indexes.
 # Exported to the allocation as EVAL_DATA_ROOT.
 # data_root: /work/<pi_group>/<user>/eval-data
