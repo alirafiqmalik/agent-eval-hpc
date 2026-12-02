@@ -10,6 +10,11 @@ The CSV files distinguish paired items, items with a score, and planned items.
 The "complete" scope includes only chunks that have all four methods on each
 item. The "all" scope uses all available pairs. The confidence intervals describe
 those pairs. Missing pairs can change the result.
+
+For TeleQnA, option_accuracy reproduces the task verifier. The alternate
+declared_option_accuracy uses every declared option ID. If the response has
+no valid explicit option, the alternate accepts one numbered heading at
+the start of the response whose leading words match the declared option.
 """
 
 from __future__ import annotations
@@ -46,8 +51,16 @@ DRAWS = 10_000
 SEED = 42
 EQUIVALENCE_MARGIN = 0.02
 ACCURACY = ("option_accuracy", "token_f1", "abstention_correct")
+DECLARED_OPTION_ACCURACY = "declared_option_accuracy"
+BINARY_METRICS = ("option_accuracy", DECLARED_OPTION_ACCURACY, "abstention_correct", "exact_match")
 RANKING = ("recall@10", "mrr@10", "ndcg@10")
-PAIRED_METRICS = (*ACCURACY, "exact_match", "answer_correctness", *RANKING)
+PAIRED_METRICS = (
+    *ACCURACY,
+    DECLARED_OPTION_ACCURACY,
+    "exact_match",
+    "answer_correctness",
+    *RANKING,
+)
 MEMBERS = {
     ("result.json",),
     ("agent", "answer.json"),
@@ -63,6 +76,8 @@ ANSWER = re.compile(
     r"(?:^|[.!?]\s+)[\s*_#>`-]*answer(?:\s*:\s*|\s+)(?:option\s*)?\**\s*([0-9]+)\b",
     re.I | re.M,
 )
+OPTION_HEADING = re.compile(r"^\s*[#>*_`]*\s*([1-9]\d*)\s*[:)]\s*[*_`]*\s*(.+)$", re.M)
+OPTION_TERMS = re.compile(r"\w+(?:[.,]\d+)*")
 LAST = datetime.max.replace(tzinfo=UTC)
 
 
@@ -88,6 +103,22 @@ class Benchmark:
     metrics: tuple[str, ...]
 
 
+def task_options(path: Path, expected: dict) -> dict[str, str]:
+    _, start, contents = path.read_text().rpartition("```json\n")
+    body, end, _ = contents.partition("\n```")
+    if not start or not end:
+        raise ValueError(f"The task instruction has no JSON block: {path}")
+    task = json.loads(body)
+    choices = {str(row["id"]): row["text"] for row in task["options"]}
+    if (
+        task["id"] != expected["id"]
+        or len(choices) != len(task["options"])
+        or str(expected["answer_id"]) not in choices
+    ):
+        raise ValueError(f"The task options do not match the gold: {path}")
+    return choices
+
+
 def read_plans(paths: list[Path], tasks: Path) -> tuple[dict, list]:
     benchmarks, provenance = {}, []
     for path in paths:
@@ -106,9 +137,11 @@ def read_plans(paths: list[Path], tasks: Path) -> tuple[dict, list]:
                 raise ValueError(f"More than one plan contains {model} and {name}")
             gold = {}
             gold_digest = hashlib.sha256()
+            options_digest = hashlib.sha256()
             known = set()
             for item in ids:
-                raw = (tasks / name / item / "tests/expected.json").read_bytes()
+                task = tasks / name / item
+                raw = (task / "tests/expected.json").read_bytes()
                 expected = json.loads(raw)
                 if expected["id"] != item or expected["benchmark"] != name:
                     raise ValueError(f"The gold ID does not match {name}/{item}")
@@ -116,6 +149,11 @@ def read_plans(paths: list[Path], tasks: Path) -> tuple[dict, list]:
                 gold[item] = expected
                 if expected["kind"] == "mcq":
                     known.add("option_accuracy")
+                    if name == "teleqna":
+                        choices = task_options(task / "instruction.md", expected)
+                        options_digest.update(canonical(choices) + b"\n")
+                        expected["option_choices"] = choices
+                        known.add(DECLARED_OPTION_ACCURACY)
                 if expected.get("answerable") is False:
                     known.add("abstention_correct")
                 if references(expected) and expected.get("answerable") is not False:
@@ -128,6 +166,8 @@ def read_plans(paths: list[Path], tasks: Path) -> tuple[dict, list]:
                 chunks, gold, tuple(metric for metric in PAIRED_METRICS if metric in known)
             )
             record["gold"][name] = gold_digest.hexdigest()
+            if DECLARED_OPTION_ACCURACY in known:
+                record.setdefault("option_choices", {})[name] = options_digest.hexdigest()
         provenance.append(record)
     return benchmarks, provenance
 
@@ -136,10 +176,10 @@ def references(gold: dict) -> list[str]:
     return [ref for ref in gold.get("references", [gold.get("reference")]) if ref]
 
 
-def option(text: str) -> int | None:
+def explicit_option(text: str) -> str:
     lines = text.strip().splitlines()
     if not lines:
-        return None
+        return ""
     first = lines[0].lstrip("#> ").translate(str.maketrans("", "", "*_`")).strip()
     if match := re.fullmatch(r"answer\s+option\s+([0-9]+)[.!]?", first, re.I):
         candidate = match[1]
@@ -151,7 +191,27 @@ def option(text: str) -> int | None:
         candidate = text.strip()
     else:
         candidate = next(iter(reversed(ANSWER.findall(text.strip()))), "")
-    return {"1": 1, "2": 2, "3": 3, "4": 4}.get(candidate.lstrip("0"))
+    return candidate.lstrip("0")
+
+
+def option(text: str) -> int | None:
+    return {"1": 1, "2": 2, "3": 3, "4": 4}.get(explicit_option(text))
+
+
+def declared_option(text: str, choices: dict[str, str]) -> str | None:
+    candidate = explicit_option(text)
+    if candidate in choices:
+        return candidate
+    headings = list(OPTION_HEADING.finditer(text))
+    if len(headings) != 1:
+        return None
+    heading = headings[0]
+    number, option_text = heading.groups()
+    if text[: heading.start()].strip() or number not in choices:
+        return None
+    expected = OPTION_TERMS.findall(choices[number].casefold())
+    actual = OPTION_TERMS.findall(option_text.casefold())
+    return number if expected and actual[: len(expected)] == expected else None
 
 
 def lcs_length(answer: list[str], reference: list[str]) -> int:
@@ -170,6 +230,10 @@ def answer_scores(answer: str, gold: dict) -> dict[str, float]:
     scores = {}
     if gold["kind"] == "mcq":
         scores["option_accuracy"] = int(option(answer) == gold["answer_id"])
+        if choices := gold.get("option_choices"):
+            scores[DECLARED_OPTION_ACCURACY] = int(
+                declared_option(answer, choices) == str(gold["answer_id"])
+            )
     if gold.get("answerable") is False:
         return scores | {
             "abstention_correct": int(bool(re.fullmatch(r"abstain[.!]?", answer.strip(), re.I)))
@@ -463,7 +527,10 @@ def scan(benchmarks, archives: Iterable[Path], sacct, evidence: Evidence, exclud
             if trace is not None:
                 scores |= retrieval_scores(trace["docs"], gold)
             previous = details.get("metrics", {})
-            for metric in scores.keys() | (previous.keys() & set(PAIRED_METRICS)):
+            archived_metrics = (scores.keys() | (previous.keys() & set(PAIRED_METRICS))) - {
+                DECLARED_OPTION_ACCURACY
+            }
+            for metric in archived_metrics:
                 expected, observed = scores.get(metric), previous.get(metric)
                 equal = (
                     expected == observed
@@ -675,8 +742,7 @@ def score_rows(benchmark: Benchmark, rows: dict, view: str) -> tuple[list, list,
                         paired_coverage=len(paired) / planned,
                         **comparison(
                             list(deltas.values()),
-                            binary=metric
-                            in ("option_accuracy", "abstention_correct", "exact_match"),
+                            binary=metric in BINARY_METRICS,
                         ),
                     )
                     if scope == "all":
@@ -783,7 +849,7 @@ def hardware_rows(first: dict, benchmarks: dict) -> tuple[list, list]:
                 agreement_ci95_high=high,
                 **comparison(
                     values,
-                    binary=metric in ("option_accuracy", "abstention_correct", "exact_match"),
+                    binary=metric in BINARY_METRICS,
                 ),
             )
             lo, hi = details["ci95_low"], details["ci95_high"]
