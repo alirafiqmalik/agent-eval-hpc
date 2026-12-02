@@ -625,6 +625,20 @@ def test_read_time_filters_do_not_change_the_plan_hash(config_path):
     assert load_config(config_path).sha256 != before["config_sha256"]
 
 
+def test_pending_benchmark_is_visible_without_changing_the_frozen_plan(config_path):
+    original = build_plan(load_config(config_path))
+    raw = yaml.safe_load(config_path.read_text())
+    raw["pending_benchmarks"] = {"gamma": "Corpus build pending"}
+    config_path.write_text(yaml.safe_dump(raw))
+    config = load_config(config_path)
+    assert config.pending_benchmarks == {"gamma": "Corpus build pending"}
+    assert build_plan(config) == original
+    raw["pending_benchmarks"]["alpha"] = "Corpus build pending"
+    config_path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="also names a scheduled benchmark"):
+        load_config(config_path)
+
+
 @pytest.mark.parametrize("line", ["{", "[]"])
 def test_invalid_shard_error_names_the_file_and_line(config_path, tmp_path, capsys, line):
     config = load_config(config_path)
@@ -836,9 +850,13 @@ def test_reconcile_groups_missing_methods_and_never_replaces_folders(
     )
     assert command.endswith(f"--run-id {campaigns[-1]['run_id']} experiments/demo/job-alpha.yaml")
 
+    variant_path = folder / "variant.yaml"
+    preserved = "# Identical settings, different formatting\n" + variant_path.read_text()
+    variant_path.write_text(preserved)
     again = run_json([*base, "--json"], capsys)
     assert [c["run_id"] for c in again["campaigns"]] == [c["run_id"] for c in campaigns]
     assert not any(c["new"] for c in again["campaigns"]) and again["warnings"] == []
+    assert variant_path.read_text() == preserved
     assert main(base) == 0
     assert all(line.startswith(("# ", "python ")) for line in capsys.readouterr().out.splitlines())
 

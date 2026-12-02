@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 
@@ -21,7 +21,7 @@ IMPORT_PATH = re.compile(r"[A-Za-z_][\w.]*:[A-Za-z_][\w.]*")
 FIELD_FILES = (".toml", ".json", ".yaml", ".yml")
 TOP_KEYS = ("seed", "model", "benchmarks", "methods", "base_variant", "gpus", "phases", "campaign")
 PLAN_KEYS = ("seed", "model", "benchmarks", "base_variant")
-OPTIONAL_KEYS = ("verified_only", "runs")
+OPTIONAL_KEYS = ("verified_only", "runs", "pending_benchmarks")
 
 
 def canonical(value) -> bytes:
@@ -132,6 +132,7 @@ class WavesConfig:
     # Count only results whose hardware record says verified: true.
     verified_only: bool = False
     runs: RunFilter = RunFilter()
+    pending_benchmarks: dict[str, str] = field(default_factory=dict)
 
     @property
     def plan_path(self) -> Path:
@@ -327,6 +328,15 @@ def load_config(path: Path, experiment: Path | None = None) -> WavesConfig:
     datasets = [benchmark.dataset for benchmark in benchmarks.values()]
     if len(set(datasets)) != len(datasets):
         check.fail("benchmarks", "must use a different dataset each")
+    pending = data.get("pending_benchmarks", {})
+    if not isinstance(pending, dict):
+        check.fail("pending_benchmarks", "must be a mapping of benchmark names to status text")
+    pending_benchmarks = {}
+    for bench, status in pending.items():
+        check.name(bench, "pending_benchmarks")
+        if bench in benchmarks:
+            check.fail("pending_benchmarks", f"also names a scheduled benchmark: {bench}")
+        pending_benchmarks[bench] = check.text(status, f"pending_benchmarks.{bench}")
 
     methods = {}
     for method, import_path in check.mapping(data["methods"], "methods").items():
@@ -383,4 +393,5 @@ def load_config(path: Path, experiment: Path | None = None) -> WavesConfig:
         sha256=sha256({key: data[key] for key in PLAN_KEYS}),
         verified_only=verified_only,
         runs=_run_filter(check, data.get("runs", {})),
+        pending_benchmarks=pending_benchmarks,
     )

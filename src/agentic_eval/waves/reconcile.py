@@ -143,12 +143,14 @@ def submit_command(config: WavesConfig, bench: str, gpu: str, folder: Path, run_
 
 
 def _existing(folder: Path, files: dict[str, str]) -> bool:
-    """True when the folder already holds these files. Other content is never replaced."""
+    """Reuse identical task selections and variant settings without rewriting the files."""
     if not folder.exists():
         return False
     try:
-        same = all((folder / name).read_text() == text for name, text in files.items())
-    except OSError:
+        same = (folder / "tasks.txt").read_text() == files["tasks.txt"] and yaml.safe_load(
+            (folder / "variant.yaml").read_text()
+        ) == yaml.safe_load(files["variant.yaml"])
+    except (OSError, yaml.YAMLError):
         same = False
     if not same:
         raise ValueError(

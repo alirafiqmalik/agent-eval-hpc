@@ -226,6 +226,7 @@ def status_report(config, plan, index, rows, skipped, submitted, coverages, wave
         "plan_sha256": plan["sha256"],
         "config_changed": plan["config_sha256"] != config.sha256,
         "waves": len(plan["waves"]),
+        "pending_benchmarks": config.pending_benchmarks,
         "index": index,
         "rows_outside_plan": dict(sorted(skipped.items())),
         "untagged_rows": sum(row.get("gpu_name") is None for row in rows),
@@ -258,6 +259,10 @@ def status_text(report: dict, phase: str | None = None) -> str:
         f"index: {report['index']['runs']} runs with archives",
         *report["warnings"],
     ]
+    if pending := report["pending_benchmarks"]:
+        lines.append(
+            "pending benchmarks: " + ", ".join(f"{b} ({state})" for b, state in pending.items())
+        )
     runs = report["submitted_runs"]
     lines.append("submitted runs: " + ", ".join(f"{len(ids)} {kind}" for kind, ids in runs.items()))
     lines += [f"  {kind}: {_few(runs[kind])}" for kind in IN_FLIGHT if runs[kind]]
@@ -384,6 +389,8 @@ def _run_waves(args: Namespace) -> int:
         for name, entry in plan["benchmarks"].items():
             sizes = [len(chunk) for chunk in entry["chunks"]]
             print(f"  {name}: {entry['tasks']} tasks in chunks of {sizes}")
+        for name, state in config.pending_benchmarks.items():
+            print(f"  {name}: pending ({state})")
         for line in _bundle_note(config, out):
             print(line)
         return 0
