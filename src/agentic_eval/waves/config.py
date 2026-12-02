@@ -102,6 +102,7 @@ class CampaignConfig:
     prefix: str
     walltime_seconds: int
     target_minutes: int | None = None
+    startup_seconds: int = 120
 
 
 @dataclass(frozen=True)
@@ -372,9 +373,10 @@ def load_config(path: Path, experiment: Path | None = None) -> WavesConfig:
         data["campaign"],
         "campaign",
         ("max_tasks", "prefix", "walltime_seconds"),
-        ("target_minutes",),
+        ("target_minutes", "startup_seconds"),
     )
     walltime = check.integer(campaign["walltime_seconds"], "campaign.walltime_seconds", 1)
+    startup = check.integer(campaign.get("startup_seconds", 120), "campaign.startup_seconds", 0)
     target = None
     if "target_minutes" in campaign:
         target = check.integer(campaign["target_minutes"], "campaign.target_minutes", 3)
@@ -382,6 +384,8 @@ def load_config(path: Path, experiment: Path | None = None) -> WavesConfig:
             check.fail(
                 "campaign.target_minutes", "must fit within 75% of campaign.walltime_seconds"
             )
+        if startup >= target * 60:
+            check.fail("campaign.startup_seconds", "must be less than the target duration")
     verified_only = data.get("verified_only", False)
     if type(verified_only) is not bool:
         check.fail("verified_only", "must be true or false")
@@ -402,6 +406,7 @@ def load_config(path: Path, experiment: Path | None = None) -> WavesConfig:
             check.name(campaign["prefix"], "campaign.prefix"),
             walltime,
             target,
+            startup,
         ),
         sha256=sha256({key: data[key] for key in PLAN_KEYS}),
         verified_only=verified_only,

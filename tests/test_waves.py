@@ -1053,6 +1053,17 @@ def test_timed_campaign_uses_gpu_method_throughput_and_caps_tasks(config_path, t
             ("alpha", methods[1], "GPU B"): 300,
         }
     )
+    # The two benchmarks share the same pilot allocation and the same elapsed time.
+    split_benchmarks = [
+        {**row, "benchmark": "beta" if i % 2 else "alpha"} for i, row in enumerate(rows)
+    ]
+    assert measured_rates(split_benchmarks) == pytest.approx(
+        {
+            (bench, method, "GPU B"): seconds
+            for bench in ("alpha", "beta")
+            for method, seconds in zip(methods, (100, 300), strict=True)
+        }
+    )
     coverage = [Coverage(config.phases[0], [chunk])]
     result = reconcile(config, plan, coverage, tmp_path / "capped", rows=rows)
     assert [len(c.tasks) for c in result.campaigns] == [5] * 7

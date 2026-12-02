@@ -21,7 +21,6 @@ from agentic_eval.unity import SUBMIT_ARGS, validate_runner
 from agentic_eval.waves.config import WavesConfig, sha256
 from agentic_eval.waves.coverage import Coverage, active_phase
 
-STARTUP_SECONDS = 120
 DEFAULT_PAIR_SECONDS = 3.0
 MAX_REMAINDER_WAIT = 3600
 
@@ -189,7 +188,8 @@ def _write_folder(config: WavesConfig, bench: str, folder: Path, files: dict[str
 def measured_rates(rows: list[dict]) -> dict[tuple[str, str, str], float]:
     """Estimate wall seconds per pair from overlapping Harbor trial intervals.
 
-    Allocate each campaign's elapsed time in proportion to time spent on its methods.
+    Allocate each campaign's elapsed time in proportion to time spent on each benchmark
+    and method.
     Exclude tiny campaigns and take the median across runs for each method on each GPU.
     """
     runs = defaultdict(list)
@@ -198,27 +198,28 @@ def measured_rates(rows: list[dict]) -> dict[tuple[str, str, str], float]:
             continue
         start, end = timestamp(row.get("started_at")), timestamp(row.get("finished_at"))
         if start and end and end > start:
-            runs[row["run_id"], row["benchmark"], row["gpu_name"]].append(
-                (row["method"], start, end)
+            runs[row["run_id"], row["gpu_name"]].append(
+                (row["benchmark"], row["method"], start, end)
             )
     samples = defaultdict(list)
-    for (_, bench, gpu_name), trials in runs.items():
+    for (_, gpu_name), trials in runs.items():
         if len(trials) < 20:
             continue
-        start = min(start for _, start, _ in trials)
-        end = max(end for _, _, end in trials)
+        start = min(start for _, _, start, _ in trials)
+        end = max(end for _, _, _, end in trials)
         durations = defaultdict(list)
-        for method, start_time, end_time in trials:
-            durations[method].append((end_time - start_time).total_seconds())
+        for bench, method, start_time, end_time in trials:
+            durations[bench, method].append((end_time - start_time).total_seconds())
         elapsed = (end - start).total_seconds()
         total = sum(sum(times) for times in durations.values())
-        for method, times in durations.items():
+        for (bench, method), times in durations.items():
             samples[bench, method, gpu_name].append(elapsed * sum(times) / (total * len(times)))
     return {group: median(values) for group, values in samples.items()}
 
 
 def campaign_parts(config, coverage, targets, rates, deferred_since):
     target = config.campaign.target_minutes
+    startup = config.campaign.startup_seconds
     groups = defaultdict(list)
     for chunk in coverage.chunks:
         if chunk.wave not in targets:
@@ -240,14 +241,14 @@ def campaign_parts(config, coverage, targets, rates, deferred_since):
         )
         limit = config.campaign.max_tasks
         if target:
-            limit = min(limit, max(1, floor((target * 60 - STARTUP_SECONDS) / per_task)))
+            limit = min(limit, max(1, floor((target * 60 - startup) / per_task)))
         parts = split(members, limit)
         minimum = (target or 0) * 40
-        if target and STARTUP_SECONDS + len(parts[-1]) * per_task < minimum:
+        if target and startup + len(parts[-1]) * per_task < minimum:
             # Keep full jobs when a balanced split would make several short jobs.
             parts = [members[i : i + limit] for i in range(0, len(members), limit)]
         for part in parts:
-            estimate = STARTUP_SECONDS + len(part) * per_task
+            estimate = startup + len(part) * per_task
             draft = (part[0][0], bench, methods, [task for _, task in part], estimate / 60)
             if target and len(part) < limit and estimate < minimum:
                 stamp = sha256([coverage.phase.name, coverage.phase.run_on, bench, methods])
@@ -302,9 +303,8 @@ def reconcile(
         return Reconciled(None, [], [], note)
     phase = coverage.phase
     targets = coverage.incomplete_waves[:waves]
-    parts, deferred, held = campaign_parts(
-        config, coverage, targets, measured_rates(rows or []), deferred_since
-    )
+    rates = measured_rates(rows or []) if config.campaign.target_minutes else {}
+    parts, deferred, held = campaign_parts(config, coverage, targets, rates, deferred_since)
     if not parts:
         pending = sum(
             sum(chunk.in_flight.values()) + sum(chunk.unknown.values())
