@@ -49,7 +49,7 @@ Modal uses `src/runners/modalcloud/connections/config.yaml` for app, volume, and
 
 - Build on Harbor. Use its job config and task format. Do not reimplement them.
 - A new experiment is a new folder, `experiments/<name>/`, not new Python code.
-- On Unity, read, write, back up, or delete only under the `owned_roots` in `connections/local.yaml`. Every other path on the shared allocation belongs to other users. Do not scan, change, or delete it, also not for storage reports.
+- On Unity, read, write, back up, or delete only under the `owned_roots` in `connections/local.yaml`. Every other path on the shared allocation belongs to other users. Do not scan, change, or delete it.
 - Do not hard-code hardware defaults. When you need hardware resources, use the Unity HPC controller tools to find what is available.
 - Keep the repository lean. Do not add docs, agent, or memory files unless the user asks.
 - Run `make check` and `make validate` before you finish a change.
