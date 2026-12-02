@@ -5,6 +5,7 @@ import re
 import tarfile
 import time
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,11 +16,18 @@ from agentic_eval.analysis.rows import Collection
 from agentic_eval.cli import main
 from agentic_eval.waves import commands, index
 from agentic_eval.waves.config import load_config
-from agentic_eval.waves.coverage import active_phase, attribute, phase_coverage, view
+from agentic_eval.waves.coverage import (
+    Chunk,
+    Coverage,
+    active_phase,
+    attribute,
+    phase_coverage,
+    view,
+)
 from agentic_eval.waves.index import iter_rows, run_allocation, update_index
 from agentic_eval.waves.inflight import submitted_runs
 from agentic_eval.waves.plan import build_plan, load_plan, stratified_order, write_plan
-from agentic_eval.waves.reconcile import reconcile
+from agentic_eval.waves.reconcile import measured_rates, reconcile
 from runners.interface import ExecutionNotFoundError
 
 GPU_A = {
@@ -971,3 +979,95 @@ def test_the_next_phase_starts_when_its_after_phase_is_complete(config_path):
     assert all(c.gpu == "b" and c.methods == ("one", "two-step") for c in result.campaigns)
     kept, skipped = attribute(config, plan, [{**rows[0], "model": "other"}])
     assert (kept, skipped) == ([], Counter({"other model": 1}))
+
+
+def test_timed_campaigns_pack_open_waves_without_repeating_pairs(config_path, tmp_path):
+    config = load_config(config_path)
+    config = replace(config, campaign=replace(config.campaign, max_tasks=4, target_minutes=90))
+    plan = build_plan(config)
+    methods = tuple(config.methods)
+    first = Chunk(1, "alpha", ["done", "a", "b"], missing={"a": methods, "b": methods})
+    second = Chunk(
+        2,
+        "alpha",
+        ["in-flight", "c", "d", "e"],
+        missing={
+            "c": methods,
+            "d": methods,
+            "e": methods[1:],
+        },
+        in_flight=Counter({"one": 1}),
+    )
+    third = Chunk(3, "alpha", ["later"], missing={"later": methods})
+    coverage = [Coverage(config.phases[0], [first, second, third])]
+    result = reconcile(config, plan, coverage, tmp_path / "campaigns", waves=2)
+    [campaign] = result.campaigns
+    assert campaign.tasks == ("a", "b", "c", "d")
+    assert campaign.methods == methods and campaign.wave == 1
+    assert "-pack-" in campaign.run_id
+    assert campaign.estimated_minutes == 2.4
+    aged = {group: stamp - 3601 for group, stamp in result.deferred_since.items()}
+    result = reconcile(config, plan, coverage, tmp_path / "campaigns", waves=2, deferred_since=aged)
+    assert {(c.tasks, c.methods) for c in result.campaigns} == {
+        (("a", "b", "c", "d"), methods),
+        (("e",), methods[1:]),
+    }
+    assert [c.wave for c in result.campaigns] == [2, 1]
+
+
+def test_timed_campaign_flushes_only_remaining_group(config_path, tmp_path):
+    config = load_config(config_path)
+    config = replace(config, campaign=replace(config.campaign, target_minutes=90))
+    plan = build_plan(config)
+    chunk = Chunk(1, "alpha", ["left"], missing={"left": ("one",)})
+    result = reconcile(config, plan, [Coverage(config.phases[0], [chunk])], tmp_path / "campaigns")
+    assert [c.tasks for c in result.campaigns] == [("left",)]
+
+
+def test_timed_campaign_uses_gpu_method_throughput_and_caps_tasks(config_path, tmp_path):
+    config = load_config(config_path)
+    config = replace(config, campaign=replace(config.campaign, max_tasks=5, target_minutes=90))
+    plan = build_plan(config)
+    methods = tuple(config.methods)
+    tasks = [f"task-{i}" for i in range(35)]
+    chunk = Chunk(1, "alpha", tasks, missing=dict.fromkeys(tasks, methods))
+    # Twenty pairs share 4000 wall seconds. The second method accounts for 75%.
+    rows = [
+        {
+            "run_id": "sample",
+            "benchmark": "alpha",
+            "gpu_name": "GPU B",
+            "method": method,
+            "scored": True,
+            "started_at": start,
+            "finished_at": "2026-01-01T01:06:40Z",
+        }
+        for method, start in zip(
+            methods, ("2026-01-01T00:44:26.666667Z", "2026-01-01T00:00:00Z"), strict=True
+        )
+        for _ in range(10)
+    ]
+    assert measured_rates(rows) == pytest.approx(
+        {
+            ("alpha", methods[0], "GPU B"): 100,
+            ("alpha", methods[1], "GPU B"): 300,
+        }
+    )
+    coverage = [Coverage(config.phases[0], [chunk])]
+    result = reconcile(config, plan, coverage, tmp_path / "capped", rows=rows)
+    assert [len(c.tasks) for c in result.campaigns] == [5] * 7
+    # Raising the task cap leaves the runtime cap in effect.
+    config = replace(config, campaign=replace(config.campaign, max_tasks=100))
+    result = reconcile(config, plan, coverage, tmp_path / "timed", rows=rows)
+    assert [len(c.tasks) for c in result.campaigns] == [11, 12, 12]
+    assert all(60 <= c.estimated_minutes <= 90 for c in result.campaigns)
+
+
+@pytest.mark.parametrize("target", [True, 2, 31])
+def test_target_minutes_reserves_walltime_headroom(config_path, target):
+    edit_config(
+        config_path,
+        lambda data: data["campaign"].update(walltime_seconds=2400, target_minutes=target),
+    )
+    with pytest.raises(ValueError, match=r"campaign.target_minutes"):
+        load_config(config_path)

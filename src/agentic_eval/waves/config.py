@@ -101,6 +101,7 @@ class CampaignConfig:
     max_tasks: int
     prefix: str
     walltime_seconds: int
+    target_minutes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -368,8 +369,19 @@ def load_config(path: Path, experiment: Path | None = None) -> WavesConfig:
         check.fail("gpus", "must use a different hardware.gpu_name each")
 
     campaign = check.mapping(
-        data["campaign"], "campaign", ("max_tasks", "prefix", "walltime_seconds")
+        data["campaign"],
+        "campaign",
+        ("max_tasks", "prefix", "walltime_seconds"),
+        ("target_minutes",),
     )
+    walltime = check.integer(campaign["walltime_seconds"], "campaign.walltime_seconds", 1)
+    target = None
+    if "target_minutes" in campaign:
+        target = check.integer(campaign["target_minutes"], "campaign.target_minutes", 3)
+        if target * 60 > walltime * 0.75:
+            check.fail(
+                "campaign.target_minutes", "must fit within 75% of campaign.walltime_seconds"
+            )
     verified_only = data.get("verified_only", False)
     if type(verified_only) is not bool:
         check.fail("verified_only", "must be true or false")
@@ -388,7 +400,8 @@ def load_config(path: Path, experiment: Path | None = None) -> WavesConfig:
         campaign=CampaignConfig(
             check.integer(campaign["max_tasks"], "campaign.max_tasks", 1),
             check.name(campaign["prefix"], "campaign.prefix"),
-            check.integer(campaign["walltime_seconds"], "campaign.walltime_seconds", 1),
+            walltime,
+            target,
         ),
         sha256=sha256({key: data[key] for key in PLAN_KEYS}),
         verified_only=verified_only,

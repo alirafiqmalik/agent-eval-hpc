@@ -28,7 +28,7 @@ from agentic_eval.analysis.rows import Allocation, Collection
 from agentic_eval.unity import SUBMIT_ARGS
 from agentic_eval.waves.config import RunFilter, normal
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 ARCHIVE = "harbor-jobs.tar.gz"
 MANIFEST = Path("results/evaluation-manifest.json")
 FINGERPRINTS = ("snapshot_sha256", "template_sha256", "final_prompt_sha256", "truncated_passages")
@@ -175,6 +175,7 @@ def scan_run(run: Path, root: Path, datasets: Datasets | None = None) -> list[di
                 ),
                 "model": trial.model,
                 "scored": isinstance(metrics, dict),
+                "started_at": trial.started_at,
                 "finished_at": trial.finished_at,
                 "metrics": metrics if isinstance(metrics, dict) else None,
                 "usage": usage,

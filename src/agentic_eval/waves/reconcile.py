@@ -5,17 +5,25 @@ from __future__ import annotations
 import re
 import shlex
 import shutil
+from collections import defaultdict
 from dataclasses import dataclass
+from math import floor
 from pathlib import Path
+from statistics import median
 from tempfile import mkdtemp
+from time import time
 
 import yaml
 
-from agentic_eval.analysis.collect import mapping
+from agentic_eval.analysis.collect import mapping, timestamp
 from agentic_eval.jobs import EffectiveRun
 from agentic_eval.unity import SUBMIT_ARGS, validate_runner
 from agentic_eval.waves.config import WavesConfig, sha256
 from agentic_eval.waves.coverage import Coverage, active_phase
+
+STARTUP_SECONDS = 120
+DEFAULT_PAIR_SECONDS = 3.0
+MAX_REMAINDER_WAIT = 3600
 
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}")
 
@@ -32,6 +40,7 @@ class Campaign:
     folder: Path
     command: str
     new: bool
+    estimated_minutes: float
 
 
 @dataclass(frozen=True)
@@ -40,6 +49,7 @@ class Reconciled:
     waves: list[int]
     campaigns: list[Campaign]  # highest priority last
     note: str
+    deferred_since: dict[str, float] | None = None
 
 
 def method_code(config: WavesConfig, methods: tuple[str, ...]) -> str:
@@ -70,7 +80,8 @@ def campaign_id(
         {"tasks": sorted(tasks), "methods": sorted(methods), "gpu": gpu, "plan": plan["sha256"]}
     )[:8]
     code = method_code(config, methods)
-    base = f"{config.campaign.prefix}-{gpu}-w{wave}-{bench}-c{wave}-{code}-{digest}"
+    prefix = config.campaign.prefix + ("-pack" if config.campaign.target_minutes else "")
+    base = f"{prefix}-{gpu}-w{wave}-{bench}-c{wave}-{code}-{digest}"
     run_id, attempt = base, 1
     # A receipt means this exact campaign ran before without these results. Use a new id,
     # because the controller returns the old campaign for an old id.
@@ -175,13 +186,106 @@ def _write_folder(config: WavesConfig, bench: str, folder: Path, files: dict[str
         raise
 
 
+def measured_rates(rows: list[dict]) -> dict[tuple[str, str, str], float]:
+    """Estimate wall seconds per pair from overlapping Harbor trial intervals.
+
+    Allocate each campaign's elapsed time in proportion to time spent on its methods.
+    Exclude tiny campaigns and take the median across runs for each method on each GPU.
+    """
+    runs = defaultdict(list)
+    for row in rows:
+        if not row.get("scored") or row.get("superseded") or not row.get("gpu_name"):
+            continue
+        start, end = timestamp(row.get("started_at")), timestamp(row.get("finished_at"))
+        if start and end and end > start:
+            runs[row["run_id"], row["benchmark"], row["gpu_name"]].append(
+                (row["method"], start, end)
+            )
+    samples = defaultdict(list)
+    for (_, bench, gpu_name), trials in runs.items():
+        if len(trials) < 20:
+            continue
+        start = min(start for _, start, _ in trials)
+        end = max(end for _, _, end in trials)
+        durations = defaultdict(list)
+        for method, start_time, end_time in trials:
+            durations[method].append((end_time - start_time).total_seconds())
+        elapsed = (end - start).total_seconds()
+        total = sum(sum(times) for times in durations.values())
+        for method, times in durations.items():
+            samples[bench, method, gpu_name].append(elapsed * sum(times) / (total * len(times)))
+    return {group: median(values) for group, values in samples.items()}
+
+
+def campaign_parts(config, coverage, targets, rates, deferred_since):
+    target = config.campaign.target_minutes
+    groups = defaultdict(list)
+    for chunk in coverage.chunks:
+        if chunk.wave not in targets:
+            continue
+        for task in chunk.tasks:
+            if methods := chunk.missing.get(task):
+                groups[None if target else chunk.wave, chunk.benchmark, methods].append(
+                    (chunk.wave, task)
+                )
+
+    now = time()
+    gpu_name = config.gpus[coverage.phase.run_on].gpu_name
+    ready, tails = [], []
+    for (_, bench, methods), members in groups.items():
+        if target:
+            members.sort(key=lambda member: member[0])
+        per_task = sum(
+            rates.get((bench, method, gpu_name), DEFAULT_PAIR_SECONDS) for method in methods
+        )
+        limit = config.campaign.max_tasks
+        if target:
+            limit = min(limit, max(1, floor((target * 60 - STARTUP_SECONDS) / per_task)))
+        parts = split(members, limit)
+        minimum = (target or 0) * 40
+        if target and STARTUP_SECONDS + len(parts[-1]) * per_task < minimum:
+            # Keep full jobs when a balanced split would make several short jobs.
+            parts = [members[i : i + limit] for i in range(0, len(members), limit)]
+        for part in parts:
+            estimate = STARTUP_SECONDS + len(part) * per_task
+            draft = (part[0][0], bench, methods, [task for _, task in part], estimate / 60)
+            if target and len(part) < limit and estimate < minimum:
+                stamp = sha256([coverage.phase.name, coverage.phase.run_on, bench, methods])
+                tails.append((stamp, draft))
+            else:
+                ready.append(draft)
+
+    # If nothing else in this phase can add work, flush the final tails immediately.
+    other_work = bool(ready) or any(
+        chunk.in_flight or chunk.unknown or (chunk.wave not in targets and chunk.missing)
+        for chunk in coverage.chunks
+    )
+    deferred = {}
+    held = 0
+    for stamp, draft in tails:
+        since = (deferred_since or {}).get(stamp, now)
+        if other_work:
+            deferred[stamp] = since
+        if not other_work or now - since >= MAX_REMAINDER_WAIT:
+            ready.append(draft)
+        else:
+            held += 1
+    return ready, deferred, held
+
+
 def reconcile(
-    config: WavesConfig, plan: dict, coverages: list[Coverage], out: Path, waves: int = 1
+    config: WavesConfig,
+    plan: dict,
+    coverages: list[Coverage],
+    out: Path,
+    waves: int = 1,
+    *,
+    rows: list[dict] | None = None,
+    deferred_since: dict[str, float] | None = None,
 ) -> Reconciled:
     """Write one folder per campaign and return the campaigns, highest priority last.
 
-    Missing results of the first `waves` incomplete waves of the active phase are grouped
-    by benchmark, chunk, and the set of methods each task lacks, then split by max_tasks.
+    A timed campaign can span open waves if its benchmark and missing methods match.
     """
     coverage = active_phase(coverages)
     if coverage is None:
@@ -198,17 +302,17 @@ def reconcile(
         return Reconciled(None, [], [], note)
     phase = coverage.phase
     targets = coverage.incomplete_waves[:waves]
-    groups: dict[tuple, list[str]] = {}
-    pending = 0
-    for chunk in coverage.chunks:
-        if chunk.wave in targets:
-            pending += sum(chunk.in_flight.values()) + sum(chunk.unknown.values())
-            for task in chunk.tasks:
-                if methods := chunk.missing.get(task):
-                    groups.setdefault((chunk.wave, chunk.benchmark, methods), []).append(task)
-    if not groups:
-        note = f"phase {phase.name} waves {targets}: nothing missing, {pending} results in flight"
-        return Reconciled(phase.name, targets, [], note)
+    parts, deferred, held = campaign_parts(
+        config, coverage, targets, measured_rates(rows or []), deferred_since
+    )
+    if not parts:
+        pending = sum(
+            sum(chunk.in_flight.values()) + sum(chunk.unknown.values())
+            for chunk in coverage.chunks
+            if chunk.wave in targets
+        )
+        note = f"{held} short groups waiting to pack" if held else "nothing missing"
+        return Reconciled(phase.name, targets, [], f"{note}, {pending} results in flight", deferred)
     base = next(iter(config.benchmarks.values()))
     model = EffectiveRun.load(base.job, variant=config.base_variant).agent.get("model")
     if model != config.model:
@@ -217,21 +321,20 @@ def reconcile(
     bench_rank = {name: index for index, name in enumerate(config.benchmarks)}
     method_rank = {name: index for index, name in enumerate(config.methods)}
     drafts = []
-    for (wave, bench, methods), tasks in sorted(
-        groups.items(),
-        key=lambda item: (item[0][0], bench_rank[item[0][1]], [method_rank[m] for m in item[0][2]]),
+    for wave, bench, methods, part, minutes in sorted(
+        parts,
+        key=lambda item: (item[0], bench_rank[item[1]], [method_rank[m] for m in item[2]]),
     ):
-        for part in split(tasks, config.campaign.max_tasks):
-            run_id = campaign_id(config, plan, phase.run_on, wave, bench, methods, part)
-            variant = compose_variant(config, bench, phase.run_on, methods, run_id)
-            files = {
-                "tasks.txt": "".join(f"{task}\n" for task in sorted(part)),
-                "variant.yaml": yaml.safe_dump(variant, sort_keys=False),
-            }
-            drafts.append((run_id, wave, bench, methods, part, out / run_id, files))
+        run_id = campaign_id(config, plan, phase.run_on, wave, bench, methods, part)
+        variant = compose_variant(config, bench, phase.run_on, methods, run_id)
+        files = {
+            "tasks.txt": "".join(f"{task}\n" for task in sorted(part)),
+            "variant.yaml": yaml.safe_dump(variant, sort_keys=False),
+        }
+        drafts.append((run_id, wave, bench, methods, part, out / run_id, files, minutes))
     exists = {draft[0]: _existing(draft[5], draft[6]) for draft in drafts}
     campaigns = []
-    for run_id, wave, bench, methods, part, folder, files in drafts:
+    for run_id, wave, bench, methods, part, folder, files, minutes in drafts:
         if not exists[run_id]:
             _write_folder(config, bench, folder, files)
         command = submit_command(config, bench, phase.run_on, folder, run_id)
@@ -247,8 +350,10 @@ def reconcile(
                 folder,
                 command,
                 not exists[run_id],
+                round(minutes, 1),
             )
         )
     # The controller admits the newest campaign first, so the most urgent one goes last.
     campaigns.reverse()
-    return Reconciled(phase.name, targets, campaigns, "")
+    note = f"{held} short groups waiting to pack" if held else ""
+    return Reconciled(phase.name, targets, campaigns, note, deferred)

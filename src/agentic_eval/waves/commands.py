@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from argparse import Namespace
+from math import isfinite
 from pathlib import Path
 
 from agentic_eval.jobs import CONFIG_ENV, DEFAULT_CONNECTIONS
@@ -17,7 +18,13 @@ from agentic_eval.waves.coverage import (
     phase_report,
     phase_state,
 )
-from agentic_eval.waves.index import ExcludedRuns, IndexReport, iter_rows, update_index
+from agentic_eval.waves.index import (
+    ExcludedRuns,
+    IndexReport,
+    iter_rows,
+    replace_file,
+    update_index,
+)
 from agentic_eval.waves.inflight import IN_FLIGHT, KINDS, StatusFn, submitted_runs
 from agentic_eval.waves.plan import build_plan, load_plan, write_plan
 from agentic_eval.waves.reconcile import Reconciled, reconcile
@@ -34,7 +41,9 @@ ROW_FIELDS = (
     "import_path",
     "model",
     "scored",
+    "started_at",
     "finished_at",
+    "superseded",
 )
 # These change which tasks a job selects, and so the plan and the tasks of submitted runs.
 SELECTION_ENV = ("EVAL_SHARD", "EVAL_TASK_LIST", *CONFIG_ENV.values())
@@ -95,6 +104,9 @@ def add_waves_parser(actions) -> None:
         else:
             step.add_argument(
                 "--out", type=Path, help="campaign folders (default: waves/campaigns)"
+            )
+            step.add_argument(
+                "--dry-run", action="store_true", help="preserve the saved remainder wait times"
             )
             step.add_argument(
                 "--ignore-unreadable",
@@ -346,7 +358,7 @@ def reconcile_text(result: Reconciled, notes: list[str]) -> str:
         state = "new folder" if c.new else "folder exists"
         lines.append(
             f"# {c.run_id}: wave {c.wave} {c.benchmark}, {len(c.tasks)} tasks x "
-            f"{', '.join(c.methods)} on {c.gpu} ({state})"
+            f"{', '.join(c.methods)} on {c.gpu} (~{c.estimated_minutes:g} min, {state})"
         )
         lines.append(c.command)
     return "\n".join(lines)
@@ -427,7 +439,17 @@ def _run_waves(args: Namespace) -> int:
             "See waves status, then fix them or pass --ignore-unreadable"
         )
     out = args.out or config.campaigns_path
-    result = reconcile(config, plan, coverages, out, args.waves)
+    wait_path = index / "remainder-wait.json"
+    waits = {}
+    if config.campaign.target_minutes and wait_path.is_file():
+        saved = json.loads(wait_path.read_text())
+        if isinstance(saved, dict):
+            waits = {k: v for k, v in saved.items() if type(v) in (int, float) and isfinite(v)}
+    result = reconcile(
+        config, plan, coverages, out, args.waves, rows=attributed, deferred_since=waits
+    )
+    if config.campaign.target_minutes and not args.dry_run and result.deferred_since != waits:
+        replace_file(wait_path, json.dumps(result.deferred_since or {}, sort_keys=True) + "\n")
     notes = summary["warnings"]
     if any(c.new for c in result.campaigns):
         notes = [*notes, *_bundle_note(config, out)]
@@ -440,6 +462,7 @@ def _run_waves(args: Namespace) -> int:
             "benchmark": c.benchmark,
             "methods": list(c.methods),
             "tasks": len(c.tasks),
+            "estimated_minutes": c.estimated_minutes,
             "folder": str(c.folder),
             "new": c.new,
             "command": c.command,
