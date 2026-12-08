@@ -514,6 +514,9 @@ def scan(benchmarks, archives: Iterable[Path], sacct, evidence: Evidence, exclud
             if not alloc or alloc.gpu not in GPUS:
                 evidence.excluded["gpu_unknown_or_outside_view"] += 1
                 continue
+            if alloc.verified is not True:
+                evidence.excluded["unverified_hardware"] += 1
+                continue
             name, gold = match
             if "reward.json" not in files:
                 evidence.excluded["missing_reward"] += 1
