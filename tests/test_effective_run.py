@@ -98,6 +98,7 @@ def _inventory(bundle):
             path = Path(directory) / name
             assert not path.is_symlink(), path
             if path.is_file():
+                assert path.stat().st_nlink == 1, f"the controller rejects hard links: {path}"
                 data = path.read_bytes()
                 size += len(data)
                 files.append(
@@ -620,8 +621,8 @@ def test_unity_bundle_settings_stay_out_of_the_request_environment(job, tmp_path
     submitted = request_for(tmp_path, job, "probe", run=before)
     declaration = runner.declaration(submitted)
     manifest = _inventory(submitted.bundle)
-    # Opt in by renaming a new runner.yaml over the old one. The stage hard-links the old
-    # file, so an in-place edit would change the manifest that fetch attests.
+    # Opt in with a new runner.yaml. The stage holds a copy of the old file, so the
+    # manifest that fetch attests does not change.
     settings = job.parent / "runner.yaml"
     replacement = job.parent / "runner.yaml.new"
     replacement.write_text(settings.read_text() + "unity_bundle: {task_archive: true}\n")
@@ -727,15 +728,62 @@ def test_unity_stage_prunes_controller_exclusions_without_changing_the_manifest(
         }
         & linked
     )
-    # The walk before pruning linked everything but .git, .venv, .cache.
+    # The walk before pruning copied everything but .git, .venv, .cache.
     unpruned = tmp_path / ".cache/unpruned"
     for directory, dirs, names in os.walk(tmp_path):
         dirs[:] = [name for name in dirs if name not in (".git", ".venv", ".cache")]
         target = unpruned / Path(directory).relative_to(tmp_path)
         target.mkdir(parents=True, exist_ok=True)
         for name in names:
-            os.link(Path(directory) / name, target / name, follow_symlinks=False)
+            shutil.copy2(Path(directory) / name, target / name, follow_symlinks=False)
     assert _inventory(bundle) == _inventory(unpruned)
+
+
+def test_unity_stage_copies_files_and_never_hard_links_them(job, tmp_path):
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    tool = job.parent / "tools/run.sh"
+    tool.parent.mkdir()
+    tool.write_text("echo run\n")
+    tool.chmod(0o750)
+    # A tree file that already has a second link still ships as a single-link copy.
+    os.link(tool, tmp_path / "run-alias.sh")
+    run = EffectiveRun.load(job, runner_config=Path("connection.yaml"))
+    bundle = request_for(tmp_path, job, "probe", run=run).bundle
+    files = [path for path in bundle.rglob("*") if path.is_file()]
+    assert bundle / "experiments/sample/tools/run.sh" in files
+    assert bundle / "run-alias.sh" in files
+    for path in files:
+        source = tmp_path / path.relative_to(bundle)
+        assert path.stat().st_nlink == 1, path
+        assert path.read_bytes() == source.read_bytes(), path
+        assert stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(source.stat().st_mode), path
+    manifest = _inventory(bundle)
+    # A later in-place edit of the tree does not change the stage.
+    tool.write_text("echo changed\n")
+    assert _inventory(bundle) == manifest
+    # A symlink stays a symlink, so the controller still rejects it.
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes/guide.md").symlink_to("../pyproject.toml")
+    bundle = request_for(tmp_path, job, "probe", run=run).bundle
+    assert os.readlink(bundle / "notes/guide.md") == "../pyproject.toml"
+
+
+def test_oversize_bundle_stops_before_copying_large_files(job, tmp_path, monkeypatch):
+    (tmp_path / "connection.yaml").write_text("max_attempts: 1\n")
+    large = tmp_path / "large.bin"
+    large.write_bytes(bytes(4097))
+    monkeypatch.setattr("agentic_eval.unity.MAX_BUNDLE_BYTES", 4096)
+    copy = shutil.copy2
+
+    def limited_copy(source, target, **kwargs):
+        if source == large:
+            raise OSError("not enough disk space")
+        return copy(source, target, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", limited_copy)
+    with pytest.raises(ValueError, match="over the controller limit"):
+        request_for(tmp_path, job, "probe", runner_config=Path("connection.yaml"))
+    assert not list((tmp_path / ".cache/unity-bundles").iterdir())
 
 
 def test_unity_bundle_over_the_controller_limit_fails_before_submit(job, tmp_path, monkeypatch):
@@ -801,7 +849,7 @@ def test_unity_task_archive_runs_from_a_read_only_bundle(job, tmp_path, monkeypa
         job, runner_config=Path("connection.yaml"), shard="1/2", task_list=Path("names.txt")
     )
     request = request_for(tmp_path, job, "probe", run=run)
-    # The controller ships a read-only copy. Never chmod the stage: it hard-links the fixture.
+    # The controller ships a read-only copy. Never chmod the stage: modes are in its manifest.
     source = tmp_path / ".cache/source"
     shutil.copytree(request.bundle, source)
     shutil.copyfile(ROOT / "src/runners/unityhpc/jobs/task.sh", source / "task.sh")

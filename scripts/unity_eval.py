@@ -25,7 +25,9 @@ class IncompleteEvaluationError(ValueError):
     """A terminal allocation has incomplete results, eligible for a recorded retry."""
 
 
-def _transient(error: Exception) -> bool:
+def _transient(runner, error: Exception) -> bool:
+    if not getattr(runner, "retry_transport_errors", True):
+        return False
     if isinstance(error, ControllerError):
         return error.status == 429 or error.status >= 500
     return isinstance(error, (URLError, TimeoutError, RemoteDisconnected, ConnectionError))
@@ -41,7 +43,7 @@ def wait_for_terminal(runner, run_id: str, poll_seconds: int) -> dict:
             campaign = runner.status(run_id)
             failures = 0
         except TRANSPORT_ERRORS as error:
-            if not _transient(error):
+            if not _transient(runner, error):
                 raise
             failures += 1
             if failures > 20:
@@ -70,7 +72,7 @@ def submit_with_retries(runner, request) -> None:
             runner.submit(request)
             return
         except TRANSPORT_ERRORS as error:
-            if not _transient(error) or attempt == 5:
+            if not _transient(runner, error) or attempt == 5:
                 raise
             print(f"{request.id}: submission retry {attempt}/5: {error}", flush=True)
             time.sleep(30)
@@ -86,7 +88,7 @@ def collect(
             receipts = runner.fetch(run_id, output)
             break
         except TRANSPORT_ERRORS as error:
-            if not _transient(error) or attempt == 5:
+            if not _transient(runner, error) or attempt == 5:
                 raise
             print(f"{run_id}: artifact fetch retry {attempt}/5: {error}", flush=True)
             time.sleep(30)

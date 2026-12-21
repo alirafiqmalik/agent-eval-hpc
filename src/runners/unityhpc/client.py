@@ -18,13 +18,26 @@ from urllib.request import Request, urlopen
 class ControllerError(RuntimeError):
     def __init__(self, status: int, message: str):
         self.status = status
+        # A proxy 503 does not prove that the controller rejected the campaign.
+        self.confirmed_unavailable = False
+        if status == 503:
+            try:
+                body = json.loads(message)
+            except ValueError:
+                body = None
+            self.confirmed_unavailable = (
+                isinstance(body, dict) and body.get("ok") is False and body.get("status") == 503
+            )
         super().__init__(f"controller HTTP {status}: {message}")
 
 
 class Client:
-    def __init__(self, url: str, timeout: int, *, max_download_bytes: int | None):
+    def __init__(
+        self, url: str, timeout: int, *, max_download_bytes: int | None, retry_reads: bool = True
+    ):
         self.url = url.rstrip("/")
         self.timeout = timeout
+        self.retry_reads = retry_reads
         if max_download_bytes is not None and (
             type(max_download_bytes) is not int or max_download_bytes < 0
         ):
@@ -43,7 +56,8 @@ class Client:
         )
         # Planning is read-only despite using POST. Mutations are retried by the
         # caller only when their identity makes that safe.
-        attempts = 8 if method == "GET" or route == "/api/v1/campaigns/plan" else 1
+        read_only = method == "GET" or route == "/api/v1/campaigns/plan"
+        attempts = 8 if self.retry_reads and read_only else 1
         for attempt in range(attempts):
             try:
                 with urlopen(request, timeout=self.timeout) as response:

@@ -54,11 +54,10 @@ BUNDLE_SETTINGS = {"task_archive", "dataset_files", "metadata_key"}
 def bundle_settings(runner: dict) -> tuple[bool, dict[str, list[str]], str]:
     """Read runner.yaml unity_bundle: task_archive, dataset_files, and metadata_key.
 
-    Turn it on in a new variant runner overlay, or rename a new runner.yaml over the old
-    one. Stages hard-link runner.yaml, so an in-place edit changes earlier stages, and
-    fetch of their in-flight campaigns then fails attestation. With task_archive the node
-    has no task folders under the experiment, so keep it off for experiments whose tools
-    read tasks/, such as verus_specgym_reproduce.
+    Turn it on in a new variant runner overlay or in runner.yaml. Stages hold copies, so
+    an edit does not change an earlier stage. With task_archive the node has no task
+    folders under the experiment, so keep it off for experiments whose tools read tasks/,
+    such as verus_specgym_reproduce.
     """
     settings = runner.get("unity_bundle")
     settings = {} if settings is None else settings
@@ -150,8 +149,16 @@ def request_for(
     )
 
 
+def _check_bundle_size(size: int) -> None:
+    if size > MAX_BUNDLE_BYTES:
+        raise ValueError(
+            f"the Unity bundle would hold at least {size:,} bytes, over the controller limit of "
+            f"{MAX_BUNDLE_BYTES:,} bytes (256 MiB); select fewer tasks or dataset files"
+        )
+
+
 def stage_bundle(run: EffectiveRun, job: JobConfig, run_id: str) -> Path:
-    """Link the repository into .cache/unity-bundles/<run_id> with only this run's tasks.
+    """Copy the repository into .cache/unity-bundles/<run_id> with only this run's tasks.
 
     The controller ships every file under the bundle path that it does not exclude, up to
     256 MiB, and the generated benchmarks hold far more task folders than one run reads.
@@ -206,19 +213,20 @@ def stage_bundle(run: EffectiveRun, job: JobConfig, run_id: str) -> Path:
                 names = [name for name in names if name != TASK_ARCHIVE]
             target = staging / relative
             target.mkdir(exist_ok=True)
-            # os.walk does not enter linked folders. Link them so the controller rejects them.
+            # The controller rejects hard links, so copy each file. os.walk does not enter
+            # linked folders: keep them and other symlinks as symlinks, which the controller
+            # rejects. It skips other special files, so they are not shipped.
             for name in [*names, *(name for name in dirs if (source / name).is_symlink())]:
-                os.link(source / name, target / name, follow_symlinks=False)
                 info = os.lstat(source / name)
-                if stat.S_ISREG(info.st_mode):
+                if stat.S_ISLNK(info.st_mode):
+                    os.symlink(os.readlink(source / name), target / name)
+                elif stat.S_ISREG(info.st_mode):
                     size += info.st_size
+                    _check_bundle_size(size)
+                    shutil.copy2(source / name, target / name, follow_symlinks=False)
         if archive:
             size += _write_task_archive(run.root, tasks, staging / TASK_ARCHIVE, excludes)
-        if size > MAX_BUNDLE_BYTES:
-            raise ValueError(
-                f"the Unity bundle would hold {size:,} bytes, over the controller limit of "
-                f"{MAX_BUNDLE_BYTES:,} bytes (256 MiB); select fewer tasks or dataset files"
-            )
+            _check_bundle_size(size)
         shutil.rmtree(destination, ignore_errors=True)
         staging.rename(destination)
     except BaseException:

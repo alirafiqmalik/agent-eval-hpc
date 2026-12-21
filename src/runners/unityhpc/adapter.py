@@ -10,7 +10,7 @@ import os
 import re
 from datetime import datetime
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from runners.budget import Budget
 from runners.interface import (
@@ -22,6 +22,66 @@ from runners.interface import (
 from runners.unityhpc.backup import backup_after_fetch
 from runners.unityhpc.client import Client, ControllerError
 from runners.unityhpc.connection import load_connection
+
+# Optional profile keys for controller-managed storage. Each one enters the declaration
+# only when the profile sets it. The controller decides whether the values are acceptable.
+MANAGED_KEYS = ("project_id", "storage_bytes", "result_bytes", "assets", "asset_sha256")
+# The profile key tasks.<task_id> may set these fields of the tasks this runner declares.
+TASK_IDS = frozenset({"evaluation", "model-server"})
+TASK_KEYS = frozenset({"container", "checkpoints"})
+DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def _name(value: object) -> bool:
+    return type(value) is str and value != ""
+
+
+def _stored_path(value: object) -> bool:
+    """A relative path in the form the controller stores, so that attestation matches."""
+    if not _name(value) or value == "." or any(c in value for c in "\0\r\n"):
+        return False
+    path = PurePosixPath(value)
+    return str(path) == value and not path.is_absolute() and ".." not in path.parts
+
+
+def _managed_fields(config: dict) -> tuple[dict, dict]:
+    """Check the profile before the caller records a submission attempt."""
+    fields = {key: config[key] for key in MANAGED_KEYS if key in config}
+    if "project_id" in fields and not _name(fields["project_id"]):
+        raise ValueError("connection project_id must be a nonempty string")
+    for key in ("storage_bytes", "result_bytes"):
+        if key in fields and (type(fields[key]) is not int or fields[key] < 1):
+            raise ValueError(f"connection {key} must be a positive integer")
+    assets = fields.get("assets", [])
+    if type(assets) is not list or not all(map(_name, assets)) or len(set(assets)) < len(assets):
+        raise ValueError("connection assets must be a list of distinct names")
+    pins = fields.get("asset_sha256", {})
+    if (
+        type(pins) is not dict
+        or set(pins) != set(assets)
+        or not all(type(digest) is str and DIGEST.fullmatch(digest) for digest in pins.values())
+    ):
+        raise ValueError(
+            "connection asset_sha256 must give one 64-digit lowercase hex digest "
+            "for each name in assets"
+        )
+    settings = config.get("tasks", {})
+    if (
+        type(settings) is not dict
+        or settings.keys() - TASK_IDS
+        or any(type(value) is not dict or value.keys() - TASK_KEYS for value in settings.values())
+    ):
+        raise ValueError(
+            f"connection tasks may set only {sorted(TASK_KEYS)} for {sorted(TASK_IDS)}"
+        )
+    for task_id, values in settings.items():
+        where = f"connection tasks.{task_id}"
+        if "container" in values and values["container"] not in assets:
+            raise ValueError(f"{where}.container must name a declared asset")
+        checkpoints = values.get("checkpoints", [])
+        if type(checkpoints) is not list or not all(map(_stored_path, checkpoints)):
+            raise ValueError(f"{where}.checkpoints must list normalized relative paths")
+    return fields, settings
 
 
 class UnityRunner:
@@ -48,6 +108,9 @@ class UnityRunner:
 
     def __init__(self, config: Path, budget: Budget | None = None):
         self.config = load_connection(config)
+        self._managed, self._task_settings = _managed_fields(self.config)
+        # Managed campaigns require an operator decision after a transport failure.
+        self.retry_transport_errors = not (self._managed or self._task_settings)
         if not Path(self.config["runtime_root"]).is_absolute():
             raise ValueError("Unity runtime_root must be an absolute path")
         download_limit = self.config["download_limit_gib"]
@@ -60,6 +123,7 @@ class UnityRunner:
         self.client = Client(
             self.config["controller_url"],
             int(os.environ.get("UNITYHPC_CONTROLLER_TIMEOUT", self.config["timeout_seconds"])),
+            retry_reads=self.retry_transport_errors,
             max_download_bytes=None if download_limit is None else int(download_limit * 1024**3),
         )
         limits = self.config["allocation_limits"]
@@ -167,9 +231,12 @@ class UnityRunner:
                 EVAL_ALLOCATED_MEMORY_MB=str(worker["allocated_memory_mb"]),
             )
             tasks.append(server_task)
+        for task in tasks:
+            task.update(copy.deepcopy(self._task_settings.get(task["task_id"], {})))
         return {
             "schema_version": 1,
             "campaign_id": request.id,
+            **copy.deepcopy(self._managed),
             "bundle": {
                 "path": str(request.bundle.resolve()),
                 "exclude": self.BUNDLE_EXCLUDES,
@@ -179,21 +246,39 @@ class UnityRunner:
             "tasks": tasks,
         }
 
+    def _plan(self, declaration: dict) -> dict:
+        plan = self.client.json("POST", "/api/v1/campaigns/plan", declaration)
+        # Older controllers ignore pins. Require exactly one matching row per asset.
+        if pins := declaration.get("asset_sha256"):
+            assets = plan.get("assets") if isinstance(plan, dict) else None
+            if (
+                not isinstance(assets, list)
+                or len(assets) != len(pins)
+                or not all(isinstance(row, dict) and _name(row.get("name")) for row in assets)
+                or {row["name"]: row.get("sha256") for row in assets} != pins
+            ):
+                raise ValueError("controller plan does not confirm the pinned assets")
+        return plan
+
     def plan(self, request: ExecutionRequest) -> dict:
-        return self.client.json("POST", "/api/v1/campaigns/plan", self.declaration(request))
+        return self._plan(self.declaration(request))
 
     def submit(self, request: ExecutionRequest) -> dict:
         declaration = self.declaration(request)
-        self.budget.reserve(
-            request.id,
-            request.hardware["gpu_count"],
-            request.walltime_seconds,
-            request.max_attempts,
-        )
+        creating = False
         try:
+            if declaration.get("assets"):
+                self._plan(declaration)
+            self.budget.reserve(
+                request.id,
+                request.hardware["gpu_count"],
+                request.walltime_seconds,
+                request.max_attempts,
+            )
+            creating = True
             return self.client.json("POST", "/api/v1/campaigns", declaration)["campaign"]
         except ControllerError as exc:
-            if exc.status in (400, 403, 404, 422):
+            if creating and (exc.status in (400, 403, 404, 422) or exc.confirmed_unavailable):
                 self.budget.release_unsubmitted(request.id)
             if exc.status == 409:
                 raise ExecutionConflictError(str(exc)) from exc

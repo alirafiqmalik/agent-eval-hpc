@@ -2,11 +2,12 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
 
 from runners.budget import Budget
-from runners.interface import ExecutionRequest
+from runners.interface import ExecutionConflictError, ExecutionRequest
 from runners.unityhpc.adapter import UnityRunner
 from runners.unityhpc.client import Client, ControllerError
 
@@ -550,3 +551,241 @@ def test_repository_gpu_profiles_match_their_allocations(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="does not match"):
         runner.declaration(request)
+
+
+MANAGED = {
+    "project_id": "example-project",
+    "storage_bytes": 2 * 1024**3,
+    "result_bytes": 1024**3,
+    "assets": ["EXAMPLE_IMAGE", "EXAMPLE_DATA"],
+    "asset_sha256": {"EXAMPLE_IMAGE": "a" * 64, "EXAMPLE_DATA": "b" * 64},
+}
+PLAIN_TASK_KEYS = {"task_id", "model_class", "argv", "env", "resources", "outputs", "depends_on"}
+
+
+def _managed_runner(tmp_path, base="config.yaml", **settings):
+    import yaml
+
+    connections = Path(__file__).resolve().parents[1] / "src/runners/unityhpc/connections"
+    profile = yaml.safe_load((connections / base).read_text())
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump({**profile, **settings}))
+    return UnityRunner(path, Budget(tmp_path / "budget.json", **UNLIMITED))
+
+
+def _cpu_request(tmp_path):
+    return ExecutionRequest(
+        "managed-probe", tmp_path, ("python", "task.py"), ("results.jsonl",), CPU_HARDWARE, 600
+    )
+
+
+def test_profile_without_managed_keys_keeps_the_declaration(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    runner = UnityRunner(
+        root / "src/runners/unityhpc/connections/config.yaml",
+        Budget(tmp_path / "budget.json", **UNLIMITED),
+    )
+    declaration = runner.declaration(_cpu_request(tmp_path))
+    assert set(declaration) == {
+        "schema_version",
+        "campaign_id",
+        "bundle",
+        "max_concurrent",
+        "max_attempts",
+        "tasks",
+    }
+    assert set(declaration["tasks"][0]) == PLAIN_TASK_KEYS
+    assert _managed_runner(tmp_path).declaration(_cpu_request(tmp_path)) == declaration
+
+
+def test_managed_profile_keys_enter_the_declaration(tmp_path):
+    checkpoints = ["state/checkpoint.json"]
+    task = {"container": "EXAMPLE_IMAGE", "checkpoints": checkpoints}
+    runner = _managed_runner(tmp_path, **MANAGED, tasks={"evaluation": task})
+    declaration = runner.declaration(_cpu_request(tmp_path))
+    assert {key: declaration[key] for key in MANAGED} == MANAGED
+    (evaluation,) = declaration["tasks"]
+    assert set(evaluation) == PLAIN_TASK_KEYS | {"container", "checkpoints"}
+    assert (evaluation["container"], evaluation["checkpoints"]) == ("EXAMPLE_IMAGE", checkpoints)
+    # Each declaration owns its values, so a change to one does not reach the next.
+    declaration["assets"].append("OTHER")
+    evaluation["checkpoints"].append("other")
+    again = runner.declaration(_cpu_request(tmp_path))
+    assert again["assets"] == MANAGED["assets"]
+    assert again["tasks"][0]["checkpoints"] == checkpoints
+
+
+def test_task_settings_reach_only_their_task(tmp_path):
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    runner = _managed_runner(
+        tmp_path,
+        "specgym-gh200.yaml",
+        assets=["SERVER_IMAGE"],
+        asset_sha256={"SERVER_IMAGE": "a" * 64},
+        tasks={"model-server": {"container": "SERVER_IMAGE"}},
+    )
+    runtime = yaml.safe_load(
+        (root / "experiments/verus_specgym_reproduce/runner-single-gh200-q9.yaml").read_text()
+    )
+    request = ExecutionRequest(
+        "gh-managed",
+        tmp_path,
+        ("bash", "task.sh"),
+        ("harbor-jobs.tar.gz",),
+        runtime["hardware"],
+        14400,
+        environment={"EVAL_RUNNER_CONFIG": json.dumps(runtime)},
+    )
+    evaluation, server = runner.declaration(request)["tasks"]
+    assert server["container"] == "SERVER_IMAGE"
+    assert "container" not in evaluation
+    # A run without the server task ignores the server settings.
+    (single,) = runner.declaration(_cpu_request(tmp_path))["tasks"]
+    assert "container" not in single
+
+
+@pytest.mark.parametrize(
+    "settings,message",
+    [
+        ({"project_id": ""}, "project_id"),
+        ({"project_id": 7}, "project_id"),
+        ({"storage_bytes": 0}, "storage_bytes"),
+        ({"storage_bytes": True}, "storage_bytes"),
+        ({"result_bytes": "1024"}, "result_bytes"),
+        ({"assets": "EXAMPLE_IMAGE"}, "assets"),
+        ({"assets": ["EXAMPLE_IMAGE"]}, "asset_sha256"),
+        ({"tasks": {"evaluation": {"container": "UNKNOWN"}}}, "container"),
+        ({"tasks": {"evaluation": {"checkpoints": ["."]}}}, "checkpoints"),
+        ({"assets": ["EXAMPLE_IMAGE", "EXAMPLE_IMAGE"]}, "assets"),
+        ({"assets": ["EXAMPLE_IMAGE"], "asset_sha256": {}}, "asset_sha256"),
+        (
+            {"assets": ["EXAMPLE_IMAGE"], "asset_sha256": {"EXAMPLE_IMAGE": "A" * 64}},
+            "asset_sha256",
+        ),
+        ({"asset_sha256": {"EXAMPLE_IMAGE": "a" * 64}}, "asset_sha256"),
+        ({"tasks": None}, "tasks may set only"),
+        ({"tasks": {"other": {}}}, "tasks may set only"),
+        ({"tasks": {"evaluation": {"image": "EXAMPLE_IMAGE"}}}, "tasks may set only"),
+        ({"tasks": {"evaluation": {"container": ""}}}, "container"),
+        ({"tasks": {"evaluation": {"checkpoints": "state.json"}}}, "checkpoints"),
+        ({"tasks": {"evaluation": {"checkpoints": ["./state.json"]}}}, "checkpoints"),
+        ({"tasks": {"evaluation": {"checkpoints": ["../state.json"]}}}, "checkpoints"),
+        ({"tasks": {"evaluation": {"checkpoints": ["/state.json"]}}}, "checkpoints"),
+    ],
+)
+def test_malformed_managed_keys_stop_before_the_controller(
+    tmp_path, monkeypatch, settings, message
+):
+    monkeypatch.setattr(Client, "json", lambda *a: pytest.fail("controller was called"))
+    with pytest.raises(ValueError, match=message):
+        _managed_runner(tmp_path, **settings)
+
+
+@pytest.mark.parametrize(
+    "error,raised",
+    [
+        (ControllerError(409, "conflict"), ExecutionConflictError),
+        (ControllerError(503, "unavailable"), ControllerError),
+        (URLError("refused"), URLError),
+    ],
+)
+def test_managed_submission_stops_on_conflict_unavailable_or_no_connection(
+    tmp_path, monkeypatch, error, raised
+):
+    runner = _managed_runner(tmp_path, **MANAGED)
+    calls = []
+
+    def refuse(*args):
+        calls.append(args[:2])
+        if args[1].endswith("/plan"):
+            return {"assets": _planned_assets()}
+        raise error
+
+    monkeypatch.setattr(runner.client, "json", refuse)
+    with pytest.raises(raised):
+        runner.submit(_cpu_request(tmp_path))
+    assert calls == [("POST", "/api/v1/campaigns/plan"), ("POST", "/api/v1/campaigns")]
+    assert "managed-probe" in json.loads(runner.budget.path.read_text())
+
+
+def _planned_assets():
+    return [{"name": name, "sha256": pin} for name, pin in MANAGED["asset_sha256"].items()]
+
+
+@pytest.mark.parametrize("case", ["absent", "missing", "changed", "duplicate", "malformed", "ok"])
+def test_managed_submit_checks_plan_before_reserving_or_creating(tmp_path, monkeypatch, case):
+    runner = _managed_runner(tmp_path, **MANAGED)
+    planned = _planned_assets()[::-1]
+    if case == "missing":
+        planned.pop()
+    if case == "changed":
+        planned[0]["sha256"] = "f" * 64
+    if case == "duplicate":
+        planned.append(planned[0])
+    if case == "malformed":
+        planned[0] = None
+    routes = []
+
+    def respond(method, route, body):
+        routes.append(route)
+        if route.endswith("/plan"):
+            return {} if case == "absent" else {"assets": planned}
+        return {"campaign": {"id": body["campaign_id"]}}
+
+    monkeypatch.setattr(runner.client, "json", respond)
+    if case == "ok":
+        assert runner.submit(_cpu_request(tmp_path)) == {"id": "managed-probe"}
+        assert routes == ["/api/v1/campaigns/plan", "/api/v1/campaigns"]
+    else:
+        with pytest.raises(ValueError, match="asset"):
+            runner.submit(_cpu_request(tmp_path))
+        assert routes == ["/api/v1/campaigns/plan"]
+        assert not runner.budget.path.exists()
+
+
+@pytest.mark.parametrize("action", ["plan", "status", "submit"])
+@pytest.mark.parametrize("failure", ["unavailable", "disconnect"])
+def test_managed_calls_stop_at_the_first_transport_error(tmp_path, monkeypatch, action, failure):
+    import io
+    from urllib.error import HTTPError
+
+    calls = []
+    runner = _managed_runner(tmp_path, **MANAGED)
+
+    def unavailable(request, **kwargs):
+        calls.append(request.selector)
+        if action == "submit" and request.selector.endswith("/plan"):
+            return io.BytesIO(json.dumps({"assets": _planned_assets()}).encode())
+        if failure == "disconnect":
+            raise URLError("lost connection")
+        body = io.BytesIO(b'{"ok":false,"error":"scratch unavailable","status":503}')
+        raise HTTPError(request.full_url, 503, "unavailable", {}, body)
+
+    monkeypatch.setattr("runners.unityhpc.client.urlopen", unavailable)
+    monkeypatch.setattr("runners.unityhpc.client.time.sleep", lambda _: pytest.fail("retry"))
+    with pytest.raises(URLError if failure == "disconnect" else ControllerError):
+        getattr(runner, action)("managed-probe" if action == "status" else _cpu_request(tmp_path))
+    if action == "submit":
+        assert calls == ["/api/v1/campaigns/plan", "/api/v1/campaigns"]
+        holds = json.loads(runner.budget.path.read_text())
+        assert ("managed-probe" in holds) == (failure == "disconnect")
+    else:
+        assert len(calls) == 1
+
+
+def test_managed_plan_conflict_preserves_existing_reservation(tmp_path, monkeypatch):
+    runner = _managed_runner(tmp_path, **MANAGED)
+    request = _cpu_request(tmp_path)
+    runner.budget.reserve(request.id, 0, request.walltime_seconds)
+    before = runner.budget.path.read_bytes()
+
+    def conflict(method, route, body):
+        assert route.endswith("/plan")
+        raise ControllerError(409, "catalog entry changed")
+
+    monkeypatch.setattr(runner.client, "json", conflict)
+    with pytest.raises(ExecutionConflictError):
+        runner.submit(request)
+    assert runner.budget.path.read_bytes() == before

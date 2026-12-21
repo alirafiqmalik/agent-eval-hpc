@@ -187,3 +187,23 @@ def test_archive_download_keeps_manifest_on_refetch(tmp_path, monkeypatch, entry
     assert (output / "evaluation/harbor-jobs.tar.gz").is_file()
     assert not (output / "logs").exists()
     assert not (output / "results/summary.json").exists()
+
+
+@pytest.mark.parametrize("action", ["submit", "status", "fetch"])
+def test_managed_run_stops_on_transport_failure(tmp_path, monkeypatch, action):
+    from types import SimpleNamespace
+
+    def refuse(*args):
+        raise URLError("connection lost")
+
+    runner = SimpleNamespace(
+        retry_transport_errors=False, submit=refuse, status=refuse, fetch=refuse
+    )
+    monkeypatch.setattr(unity_eval.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(URLError):
+        if action == "submit":
+            unity_eval.submit_with_retries(runner, SimpleNamespace(id="run"))
+        elif action == "status":
+            unity_eval.wait_for_terminal(runner, "run", 1)
+        else:
+            unity_eval.collect(runner, tmp_path / "job.yaml", "run", tmp_path, {})
