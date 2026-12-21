@@ -11,6 +11,7 @@ import re
 from datetime import datetime
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote, urlencode
 
 from runners.budget import Budget
 from runners.interface import (
@@ -25,7 +26,16 @@ from runners.unityhpc.connection import load_connection
 
 # Optional profile keys for controller-managed storage. Each one enters the declaration
 # only when the profile sets it. The controller decides whether the values are acceptable.
-MANAGED_KEYS = ("project_id", "storage_bytes", "result_bytes", "assets", "asset_sha256")
+# An omitted result_storage stays omitted, so earlier campaigns keep their request identity.
+MANAGED_KEYS = (
+    "project_id",
+    "storage_bytes",
+    "result_bytes",
+    "result_storage",
+    "assets",
+    "asset_sha256",
+)
+RESULT_STORAGE = ("auto", "gdrive", "local")
 # The profile key tasks.<task_id> may set these fields of the tasks this runner declares.
 TASK_IDS = frozenset({"evaluation", "model-server"})
 TASK_KEYS = frozenset({"container", "checkpoints"})
@@ -52,6 +62,8 @@ def _managed_fields(config: dict) -> tuple[dict, dict]:
     for key in ("storage_bytes", "result_bytes"):
         if key in fields and (type(fields[key]) is not int or fields[key] < 1):
             raise ValueError(f"connection {key} must be a positive integer")
+    if "result_storage" in fields and fields["result_storage"] not in RESULT_STORAGE:
+        raise ValueError(f"connection result_storage must be one of {list(RESULT_STORAGE)}")
     assets = fields.get("assets", [])
     if type(assets) is not list or not all(map(_name, assets)) or len(set(assets)) < len(assets):
         raise ValueError("connection assets must be a list of distinct names")
@@ -342,6 +354,69 @@ class UnityRunner:
                 receipts.append(self.client.download(receipt, destination / task["task_id"]))
         self._settle_terminal(status, receipts)
         return receipts
+
+    def _project_id(self) -> str:
+        if "project_id" not in self._managed:
+            raise ValueError("connection has no project_id; project results need one")
+        return self._managed["project_id"]
+
+    def results(self, limit: int | None = None) -> list[dict]:
+        """List every managed attempt of this project, following next_cursor to the end."""
+        rows, after = [], None
+        while True:
+            query = {"project_id": self._project_id()}
+            if limit is not None:
+                query["limit"] = limit
+            if after is not None:
+                query["after"] = after
+            page = self.client.json("GET", "/api/v1/results?" + urlencode(query))
+            rows.extend(page["results"])
+            after = page.get("next_cursor")
+            if after is None:
+                return rows
+
+    def read(self, identity: str, task_id: str, attempt: int, path: str, destination: Path) -> dict:
+        """Download one published file, bound to its project, attempt, size and SHA-256.
+
+        The receipt comes from the project listing, not from today's storage preference,
+        so the same call reads controller-local and Drive results.
+        """
+        project = self._project_id()
+        if type(attempt) is not int or attempt < 1 or not _stored_path(path):
+            raise ValueError("read needs a positive attempt and a normalized relative path")
+        matches = [
+            item
+            for row in self.results()
+            if row.get("project_id") == project
+            and (row.get("campaign_id"), row.get("task_id"), row.get("attempt"))
+            == (identity, task_id, attempt)
+            for item in row.get("files", [])
+            if item.get("path") == path
+        ]
+        if len(matches) != 1:
+            raise ExecutionNotFoundError(
+                f"{project}/{identity}/{task_id}/a{attempt}/{path} has no single published receipt"
+            )
+        receipt = matches[0]
+        if type(receipt.get("sha256")) is not str or not DIGEST.fullmatch(receipt["sha256"]):
+            raise ValueError("controller receipt has no SHA-256 digest")
+        query = urlencode(
+            {"project_id": project, "task_id": task_id, "attempt": attempt, "path": path}
+        )
+        route = f"api/v1/campaigns/{quote(identity, safe='')}/artifacts?{query}"
+        return self.client.download(
+            {
+                "project_id": project,
+                "campaign_id": identity,
+                "task_id": task_id,
+                "attempt": attempt,
+                "path": path,
+                "size_bytes": receipt["size_bytes"],
+                "sha256": receipt["sha256"],
+                "download_url": route,
+            },
+            destination,
+        )
 
     def backup(self, run: Path) -> None:
         """Copy a fetched run to Google Drive when local.yaml drive_backup lists it."""

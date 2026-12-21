@@ -7,7 +7,7 @@ from urllib.error import URLError
 import pytest
 
 from runners.budget import Budget
-from runners.interface import ExecutionConflictError, ExecutionRequest
+from runners.interface import ExecutionConflictError, ExecutionNotFoundError, ExecutionRequest
 from runners.unityhpc.adapter import UnityRunner
 from runners.unityhpc.client import Client, ControllerError
 
@@ -789,3 +789,206 @@ def test_managed_plan_conflict_preserves_existing_reservation(tmp_path, monkeypa
     with pytest.raises(ExecutionConflictError):
         runner.submit(request)
     assert runner.budget.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("choice", ["auto", "local", "gdrive"])
+def test_explicit_result_storage_reaches_plan_submit_and_attestation(tmp_path, monkeypatch, choice):
+    storage = {key: MANAGED[key] for key in ("project_id", "storage_bytes", "result_bytes")}
+    runner = _managed_runner(tmp_path, **storage, result_storage=choice)
+    request = _cpu_request(tmp_path)
+    sent = []
+
+    def controller(method, route, body=None):
+        sent.append((route, body))
+        if route.endswith("/plan"):
+            return {"bundle": {"sha256": "a" * 64}, "result_storage": choice}
+        return {"campaign": {"id": request.id}}
+
+    monkeypatch.setattr(runner.client, "json", controller)
+    runner.plan(request)
+    runner.submit(request)
+    assert [body["result_storage"] for _, body in sent] == [choice, choice]
+    # The controller stores the declared preference in the spec it attests.
+    spec = copy.deepcopy(sent[-1][1])
+    spec["tasks"][0]["resources"].setdefault("constraint", "")
+    observation = {
+        "id": request.id,
+        "spec": {**spec, "backend": {}, "bundle_manifest": {"sha256": "a" * 64}},
+        "request_hash": hashlib.sha256(
+            json.dumps(
+                {"spec": spec, "source_sha256": "a" * 64}, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest(),
+    }
+    assert runner.attest(request, observation)["matched"] is True
+    observation["spec"].pop("result_storage")
+    assert runner.attest(request, observation)["matched"] is False
+
+
+def test_omitted_result_storage_keeps_the_earlier_request_identity(tmp_path):
+    storage = {key: MANAGED[key] for key in ("project_id", "storage_bytes", "result_bytes")}
+    declaration = _managed_runner(tmp_path, **storage).declaration(_cpu_request(tmp_path))
+    assert "result_storage" not in declaration
+
+
+@pytest.mark.parametrize("value", ["drive", "", None, 1, "LOCAL"])
+def test_unknown_result_storage_stops_before_the_controller(tmp_path, monkeypatch, value):
+    monkeypatch.setattr(Client, "json", lambda *a: pytest.fail("controller was called"))
+    with pytest.raises(ValueError, match="result_storage"):
+        _managed_runner(tmp_path, project_id="example-project", result_storage=value)
+
+
+def _results_controller(pages, payload, served):
+    """Loopback controller: paged project listing and one scoped artifact route."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            served.append((url.path, query))
+            if url.path == "/api/v1/results":
+                body = json.dumps(pages[query.get("after", "")]).encode()
+            elif url.path.endswith("/artifacts"):
+                body = payload
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _project_runner(tmp_path, monkeypatch, url):
+    monkeypatch.setenv("UNITYHPC_CONTROLLER_URL", url)
+    return _managed_runner(
+        tmp_path,
+        project_id="example-project",
+        storage_bytes=1024,
+        result_bytes=1024,
+        result_storage="local",
+    )
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_project_reader_pages_results_and_verifies_one_selected_file(
+    tmp_path, monkeypatch, tampered
+):
+    payload = b'{"answer": 42}\n'
+    receipt = {
+        "path": "metrics.json",
+        "size_bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    row = {
+        "project_id": "example-project",
+        "task_id": "evaluation",
+        "attempt": 1,
+        "destination": "local",
+        "state": "local_verified",
+    }
+    pages = {
+        "": {
+            "results": [{**row, "campaign_id": "older", "files": [receipt]}],
+            "next_cursor": 7,
+        },
+        "7": {
+            "results": [{**row, "campaign_id": "run-1", "files": [receipt]}],
+            "next_cursor": None,
+        },
+    }
+    served = []
+    server = _results_controller(pages, payload + (b"x" if tampered else b""), served)
+    try:
+        runner = _project_runner(tmp_path, monkeypatch, f"http://127.0.0.1:{server.server_port}")
+        assert [r["campaign_id"] for r in runner.results()] == ["older", "run-1"]
+        destination = tmp_path / "read"
+        if tampered:
+            with pytest.raises(ValueError, match="size"):
+                runner.read("run-1", "evaluation", 1, "metrics.json", destination)
+            assert not (destination / "metrics.json").exists()
+            return
+        verified = runner.read("run-1", "evaluation", 1, "metrics.json", destination)
+    finally:
+        server.shutdown()
+    assert json.loads(Path(verified["verified_path"]).read_text()) == {"answer": 42}
+    assert verified["sha256"] == receipt["sha256"]
+    # Only the selected file was read, through the project-scoped artifact route.
+    route, query = served[-1]
+    assert route == "/api/v1/campaigns/run-1/artifacts"
+    assert query == {
+        "project_id": "example-project",
+        "task_id": "evaluation",
+        "attempt": "1",
+        "path": "metrics.json",
+    }
+    assert [q.get("after") for r, q in served if r == "/api/v1/results"] == [None, "7"] * 2
+    assert sorted(p.name for p in destination.iterdir()) == ["metrics.json"]
+
+
+def test_project_reader_refuses_unpublished_or_other_attempts(tmp_path, monkeypatch):
+    pages = {
+        "": {
+            "results": [
+                {
+                    "project_id": "example-project",
+                    "campaign_id": "run-1",
+                    "task_id": "evaluation",
+                    "attempt": 1,
+                    "state": "pending",
+                    "files": [],
+                }
+            ],
+            "next_cursor": None,
+        }
+    }
+    served = []
+    server = _results_controller(pages, b"", served)
+    try:
+        runner = _project_runner(tmp_path, monkeypatch, f"http://127.0.0.1:{server.server_port}")
+        for attempt in (1, 2):
+            with pytest.raises(ExecutionNotFoundError):
+                runner.read("run-1", "evaluation", attempt, "metrics.json", tmp_path / "out")
+    finally:
+        server.shutdown()
+    assert all(route == "/api/v1/results" for route, _ in served)
+
+
+def test_project_reader_needs_a_project_id(tmp_path):
+    runner = _managed_runner(tmp_path)
+    with pytest.raises(ValueError, match="project_id"):
+        runner.results()
+
+
+def test_cli_lists_and_reads_through_the_project_reader(monkeypatch, capsys):
+    from agentic_eval import cli
+
+    calls = []
+
+    class Reader:
+        def results(self):
+            return [{"campaign_id": "run-1"}]
+
+        def read(self, *args):
+            calls.append(args)
+            return {"path": args[3], "sha256": "a" * 64}
+
+    monkeypatch.setattr(cli, "load_runner", lambda root, name, config: Reader())
+    assert cli.main(["results"]) == 0
+    read = ["read", "--run-id", "run-1", "--task-id", "evaluation", "--attempt", "2"]
+    assert cli.main([*read, "--path", "metrics.json", "--output", "out"]) == 0
+    assert calls == [("run-1", "evaluation", 2, "metrics.json", Path("out"))]
+    lines = capsys.readouterr().out.splitlines()
+    assert json.loads(lines[0]) == {"campaign_id": "run-1"}
+    assert json.loads(lines[1])["path"] == "metrics.json"
+    assert cli.main([*read, "--runner", "modal", "--path", "m.json", "--output", "o"]) == 2

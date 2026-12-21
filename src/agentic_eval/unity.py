@@ -184,6 +184,7 @@ def stage_bundle(run: EffectiveRun, job: JobConfig, run_id: str) -> Path:
     )
     excludes = (*CONTROLLER_EXCLUDES, *runner_class("unityhpc").BUNDLE_EXCLUDES)
     skipped = _unneeded_files(run, job, tasks, dataset_files, metadata_key)
+    private = _private_inputs(run, tasks, dataset_files)
     destination = run.root / ".cache/unity-bundles" / run_id
     _check_layout(destination, job, archive)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -207,6 +208,13 @@ def stage_bundle(run: EffectiveRun, job: JobConfig, run_id: str) -> Path:
                 for name in names
                 if not _excluded(relative / name, excludes) and source / name not in skipped
             ]
+            if source == run.root / "experiments" and not private:
+                dirs[:] = [name for name in dirs if name != "private"]
+            if relative.parts[:2] == ("experiments", "private"):
+                allowed = private.get(source)
+                if allowed is not None:
+                    dirs[:] = [name for name in dirs if name in allowed]
+                    names = [name for name in names if name in allowed]
             if source == run.root:
                 # Only this function writes a task archive. Never ship one from the tree.
                 dirs[:] = [name for name in dirs if name != TASK_ARCHIVE]
@@ -233,6 +241,30 @@ def stage_bundle(run: EffectiveRun, job: JobConfig, run_id: str) -> Path:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return destination
+
+
+def _private_inputs(
+    run: EffectiveRun, tasks: set[Path], dataset_files: dict
+) -> dict[Path, set[str]]:
+    """Prune unrelated private projects before walking their local datasets or results."""
+    private = run.root / "experiments/private"
+    entries: dict[Path, set[str]] = {}
+    experiment = run.path.parent
+    inputs = {run.path, experiment / "runner.yaml", experiment / "agent"}
+    if run.task_list:
+        inputs.add(run.root / run.task_list)
+    for paths in dataset_files.values():
+        inputs.update(Path(os.path.normpath(experiment / path)) for path in paths)
+    for path in inputs | tasks:
+        if not path.is_relative_to(private):
+            continue
+        parts = path.relative_to(private).parts
+        if len(parts) < 2:
+            raise ValueError("expected a private input inside a project directory")
+        entries.setdefault(private, set()).add(parts[0])
+        project = private / parts[0]
+        entries.setdefault(project, {"resources", "judge"}).add(parts[1])
+    return entries
 
 
 def _excluded(relative: Path, patterns: tuple[str, ...]) -> bool:

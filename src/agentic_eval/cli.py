@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from agentic_eval.launch import run_job, unpack_run, write_evaluation_manifest
 from agentic_eval.unity import runner_request, submission_for, validate_runner
 from agentic_eval.waves.commands import add_waves_parser, run_waves
 from runners.discovery import load_runner
+from runners.interface import ExecutionNotFoundError
 from runners.modalcloud.adapter import check_runner
 
 
@@ -76,6 +78,20 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--job", type=Path)
             command.add_argument("--walltime-seconds", type=int)
             add_selection_args(command)
+    results = actions.add_parser(
+        "results", help="list this project's published Unity attempts (all pages)"
+    )
+    results.add_argument("--runner", default="unityhpc", choices=("unityhpc",))
+    results.add_argument("--runner-config", type=Path, help="profile that sets project_id")
+    read = actions.add_parser(
+        "read", help="download one verified result file of one attempt by project scope"
+    )
+    _add_runner_args(read, job=False)
+    read.set_defaults(runner="unityhpc")
+    read.add_argument("--task-id", required=True)
+    read.add_argument("--attempt", type=int, required=True)
+    read.add_argument("--path", required=True, help="relative output path in the attempt")
+    read.add_argument("--output", type=Path, required=True, help="local folder for the file")
     add_report_parser(actions)
     add_waves_parser(actions)
     return commands
@@ -90,6 +106,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "waves":
             return run_waves(args)
         root = Path.cwd()
+        if args.command == "results":
+            for row in _runner(root, args).results():
+                print(json.dumps(row, sort_keys=True))
+            return 0
+        if args.command == "read":
+            if args.runner != "unityhpc":
+                raise ValueError("read supports only the unityhpc runner")
+            receipt = _runner(root, args).read(
+                args.run_id, args.task_id, args.attempt, args.path, args.output
+            )
+            print(json.dumps(receipt, sort_keys=True))
+            return 0
         if args.command in {"status", "cancel"}:
             runner = _runner(root, args)
             print(getattr(runner, args.command)(args.run_id))
@@ -157,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         submission.record()
         print(runner.submit(submission.request))
         return 0
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, ExecutionNotFoundError) as exc:
         print(exc, file=sys.stderr)
         return 2
 

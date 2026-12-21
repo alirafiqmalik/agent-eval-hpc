@@ -914,3 +914,36 @@ def test_unity_task_archive_runs_from_a_read_only_bundle(job, tmp_path, monkeypa
     assert staged == {}
     assert list(work.iterdir()) == []
     assert not list(output.glob("task-archive*"))
+
+
+def test_unity_bundle_omits_unrelated_private_experiments(job, tmp_path):
+    private = tmp_path / "experiments/private"
+    (private / "other/resources").mkdir(parents=True)
+    (private / "other/resources/corpus").write_text("unrelated")
+    (private / "other/results").mkdir()
+    (private / "other/results/metrics.json").touch()
+    connection = tmp_path / "connection.yaml"
+    connection.write_text("max_attempts: 1\n")
+    bundle = request_for(tmp_path, job, "public", connection).bundle
+    assert not (bundle / "experiments/private").exists()
+
+
+def test_unity_bundle_keeps_selected_private_inputs_only(job, tmp_path):
+    private = tmp_path / "experiments/private"
+    project = private / "chosen"
+    project.mkdir(parents=True)
+    (job.parent / "a").rename(project / "tasks")
+    job.write_text(
+        job.read_text().replace("experiments/sample/a", "experiments/private/chosen/tasks")
+    )
+    for folder in ("chosen/resources", "chosen/judge", "chosen/output", "other/resources"):
+        (private / folder).mkdir(parents=True)
+        (private / folder / "file").write_text("example")
+    connection = tmp_path / "connection.yaml"
+    connection.write_text("max_attempts: 1\n")
+    bundle = request_for(tmp_path, job, "private", connection).bundle / "experiments/private"
+    assert (bundle / "chosen/tasks/z/task.toml").is_file()
+    assert (bundle / "chosen/resources/file").is_file()
+    assert (bundle / "chosen/judge/file").is_file()
+    assert not (bundle / "chosen/output").exists()
+    assert not (bundle / "other").exists()
